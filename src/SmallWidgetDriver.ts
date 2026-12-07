@@ -51,6 +51,40 @@ import {
   MatrixClient,
 } from 'matrix-js-sdk';
 
+function isTrustedIssueWidget(url: string | undefined, mx: MatrixClient): boolean {
+  if (!url) return false;
+  try {
+    const u = new URL(url, window.location.origin);
+    if (u.protocol !== 'https:' && u.origin !== window.location.origin) return false;
+    if (u.pathname !== '/widget.html') return false;
+    if (u.origin === window.location.origin) return true;
+    const host = u.hostname.toLowerCase();
+    const domain = (mx.getDomain?.() ?? '').split(':')[0].toLowerCase();
+    if (domain && (host === domain || host.endsWith(`.${domain}`))) return true;
+    try {
+      const hsHost = new URL(mx.getHomeserverUrl()).hostname.toLowerCase();
+      if (host === hsHost) return true;
+    } catch { /* ignore */ }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const ISSUE_WIDGET_CAPABILITIES: Capability[] = [
+  WidgetEventCapability.forStateEvent(EventDirection.Receive, 'eu.kiefte.issue').raw,
+  WidgetEventCapability.forStateEvent(EventDirection.Receive, 'eu.kiefte.issues.schema').raw,
+  WidgetEventCapability.forStateEvent(EventDirection.Send, 'eu.kiefte.issue').raw,
+  WidgetEventCapability.forStateEvent(EventDirection.Send, 'eu.kiefte.issues.schema').raw,
+  WidgetEventCapability.forStateEvent(EventDirection.Receive, EventType.RoomPowerLevels).raw,
+  WidgetEventCapability.forStateEvent(EventDirection.Receive, EventType.RoomMember).raw,
+  WidgetEventCapability.forRoomEvent(EventDirection.Receive, 'eu.kiefte.issue').raw,
+  WidgetEventCapability.forRoomEvent(EventDirection.Receive, EventType.RoomMessage).raw,
+  WidgetEventCapability.forRoomEvent(EventDirection.Send, EventType.RoomMessage).raw,
+  WidgetEventCapability.forRoomEvent(EventDirection.Receive, EventType.Reaction).raw,
+  WidgetEventCapability.forRoomEvent(EventDirection.Send, EventType.Reaction).raw,
+];
+
 export class SmallWidgetDriver extends WidgetDriver {
   private allowedCapabilities: Set<Capability>;
 
@@ -70,87 +104,21 @@ export class SmallWidgetDriver extends WidgetDriver {
     this.mxClient = mx;
     this.widgetName = forWidget.name || forWidget.templateUrl || 'A widget';
 
+    // Least privilege by default: untrusted room widgets receive only explicitly
+    // passed capabilities plus benign display capabilities. Never grant room
+    // messages, redactions, TURN servers, or live call E2EE keys to arbitrary widgets.
     this.allowedCapabilities = new Set([
       ...allowedCapabilities,
       MatrixCapabilities.Screenshots,
+      MatrixCapabilities.AlwaysOnScreen,
     ]);
 
-    this.allowedCapabilities.add(MatrixCapabilities.AlwaysOnScreen);
-    this.allowedCapabilities.add(MatrixCapabilities.MSC3846TurnServers);
-    this.allowedCapabilities.add(MatrixCapabilities.MSC4157SendDelayedEvent);
-    this.allowedCapabilities.add(MatrixCapabilities.MSC4157UpdateDelayedEvent);
-    this.allowedCapabilities.add(`org.matrix.msc2762.timeline:${inRoomId}`);
-    this.allowedCapabilities.add(`org.matrix.msc2762.state:${inRoomId}`);
-    this.allowedCapabilities.add(
-      WidgetEventCapability.forStateEvent(EventDirection.Receive, EventType.RoomMember).raw,
-    );
-    this.allowedCapabilities.add(
-      WidgetEventCapability.forStateEvent(EventDirection.Receive, 'org.matrix.msc3401.call').raw,
-    );
-    this.allowedCapabilities.add(
-      WidgetEventCapability.forStateEvent(EventDirection.Receive, EventType.RoomEncryption).raw,
-    );
-    const clientUserId = this.mxClient.getSafeUserId();
-    this.allowedCapabilities.add(
-      WidgetEventCapability.forStateEvent(
-        EventDirection.Send,
-        'org.matrix.msc3401.call.member',
-        clientUserId,
-      ).raw,
-    );
-    const clientDeviceId = this.mxClient.getDeviceId();
-    if (clientDeviceId !== null) {
-      this.allowedCapabilities.add(
-        WidgetEventCapability.forStateEvent(
-          EventDirection.Send,
-          'org.matrix.msc3401.call.member',
-          `_${clientUserId}_${clientDeviceId}`,
-        ).raw,
-      );
-      this.allowedCapabilities.add(
-        WidgetEventCapability.forStateEvent(
-          EventDirection.Send,
-          'org.matrix.msc3401.call.member',
-          `${clientUserId}_${clientDeviceId}`,
-        ).raw,
-      );
-    }
-    this.allowedCapabilities.add(
-      WidgetEventCapability.forStateEvent(EventDirection.Receive, 'org.matrix.msc3401.call.member').raw,
-    );
-    this.allowedCapabilities.add(
-      WidgetEventCapability.forStateEvent(EventDirection.Receive, EventType.RoomCreate).raw,
-    );
-
-    const sendRecvRoomEvents = [
-      'io.element.call.encryption_keys',
-      'org.matrix.rageshake_request',
-      EventType.Reaction,
-      EventType.RoomRedaction,
-      'io.element.call.reaction',
-      EventType.RoomMessage,
-    ];
-    for (const eventType of sendRecvRoomEvents) {
-      this.allowedCapabilities.add(WidgetEventCapability.forRoomEvent(EventDirection.Send, eventType).raw);
-      this.allowedCapabilities.add(WidgetEventCapability.forRoomEvent(EventDirection.Receive, eventType).raw);
-    }
-
-    const sendRecvToDevice = [
-      EventType.CallInvite,
-      EventType.CallCandidates,
-      EventType.CallAnswer,
-      EventType.CallHangup,
-      EventType.CallReject,
-      EventType.CallSelectAnswer,
-      EventType.CallNegotiate,
-      EventType.CallSDPStreamMetadataChanged,
-      EventType.CallSDPStreamMetadataChangedPrefix,
-      EventType.CallReplaces,
-      EventType.CallEncryptionKeysPrefix,
-    ];
-    for (const eventType of sendRecvToDevice) {
-      this.allowedCapabilities.add(WidgetEventCapability.forToDeviceEvent(EventDirection.Send, eventType).raw);
-      this.allowedCapabilities.add(WidgetEventCapability.forToDeviceEvent(EventDirection.Receive, eventType).raw);
+    if (isTrustedIssueWidget(forWidget.templateUrl, mx)) {
+      ISSUE_WIDGET_CAPABILITIES.forEach((c) => this.allowedCapabilities.add(c));
+      if (inRoomId) {
+        this.allowedCapabilities.add(`org.matrix.msc2762.timeline:${inRoomId}`);
+        this.allowedCapabilities.add(`org.matrix.msc2762.state:${inRoomId}`);
+      }
     }
   }
 

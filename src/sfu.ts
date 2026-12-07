@@ -9,10 +9,84 @@ import { MatrixRTCSession } from 'matrix-js-sdk/lib/matrixrtc/MatrixRTCSession.j
 
 export interface SfuTokenResult { jwt: string; url: string }
 
-export async function fetchSfuToken(mx: MatrixClient, serviceUrl: string, roomId: string): Promise<SfuTokenResult> {
+function isLocalhostHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1' || h.endsWith('.localhost');
+}
+
+export function validateSfuServiceUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try { parsed = new URL(trimmed); } catch {
+    throw new Error(`Invalid SFU service URL: ${raw}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS SFU service URL: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('SFU service URL must not contain credentials, query parameters, or fragments');
+  }
+  if (isLocalhostHost(parsed.hostname)) {
+    throw new Error('Refusing loopback SFU service URL');
+  }
+  return trimmed;
+}
+
+export function validateLiveKitUrl(raw: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error('SFU returned an empty LiveKit URL');
+  }
+  let parsed: URL;
+  try { parsed = new URL(raw.trim()); } catch {
+    throw new Error(`SFU returned an invalid LiveKit URL: ${raw}`);
+  }
+  if (parsed.protocol !== 'wss:' && parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-TLS LiveKit URL: ${parsed.protocol}`);
+  }
+  if (isLocalhostHost(parsed.hostname)) {
+    throw new Error('Refusing loopback LiveKit URL');
+  }
+  return parsed.toString();
+}
+
+const consentedForeignSfuHosts = new Set<string>();
+
+function isTrustedSfuHost(hostname: string, mx: MatrixClient, trustedUrls: string[]): boolean {
+  const lower = hostname.toLowerCase();
+  const domain = (mx.getDomain?.() ?? mx.getUserId()?.split(':')[1] ?? '').toLowerCase();
+  if (domain && (lower === domain || lower.endsWith(`.${domain}`))) return true;
+  try {
+    const hsHost = new URL(mx.getHomeserverUrl()).hostname.toLowerCase();
+    if (lower === hsHost || lower.endsWith(`.${hsHost}`)) return true;
+  } catch { /* ignore */ }
+  for (const u of trustedUrls) {
+    try {
+      if (new URL(u).hostname.toLowerCase() === lower) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+export async function fetchSfuToken(
+  mx: MatrixClient,
+  serviceUrl: string,
+  roomId: string,
+  trustedUrls: string[] = [],
+): Promise<SfuTokenResult> {
+  const safeServiceUrl = validateSfuServiceUrl(serviceUrl);
+  const host = new URL(safeServiceUrl).hostname.toLowerCase();
+  if (!isTrustedSfuHost(host, mx, trustedUrls) && !consentedForeignSfuHosts.has(host)) {
+    const ok = typeof window === 'undefined' || window.confirm(
+      `This call is hosted on a third-party server (${host}). Share a Matrix OpenID verification token with ${host} to join the call?`,
+    );
+    if (!ok) {
+      throw new Error(`Declined sending OpenID token to third-party SFU ${host}`);
+    }
+    consentedForeignSfuHosts.add(host);
+  }
   const deviceId = mx.getDeviceId() ?? 'UNKNOWN';
   const openIdToken = await mx.getOpenIdToken();
-  const resp = await fetch(`${serviceUrl}/sfu/get`, {
+  const resp = await fetch(`${safeServiceUrl}/sfu/get`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -27,8 +101,12 @@ export async function fetchSfuToken(mx: MatrixClient, serviceUrl: string, roomId
     }),
   });
   if (!resp.ok) throw new Error(`SFU token request failed (${resp.status}): ${await resp.text()}`);
-  const data = await resp.json();
-  return { jwt: data.jwt, url: data.url };
+  const data = await resp.json() as { jwt?: unknown; url?: unknown };
+  if (typeof data.jwt !== 'string' || !data.jwt) {
+    throw new Error('SFU token response missing jwt');
+  }
+  const safeLkUrl = validateLiveKitUrl(typeof data.url === 'string' ? data.url : '');
+  return { jwt: data.jwt, url: safeLkUrl };
 }
 
 type RtcFocus = { type: string; livekit_service_url?: string; livekit_alias?: string };

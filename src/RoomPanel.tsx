@@ -18,7 +18,22 @@ import type { CustomEmoji } from './sources/matrix';
 import { CollapsibleBody } from './CollapsibleBody';
 
 const escapeHtml = (s: string) =>
-  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+function safeHttpUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
 
 // Day-separator label: Today / Yesterday / weekday (this week) / full date.
 function dayLabel(ts: number): string {
@@ -32,12 +47,13 @@ function dayLabel(ts: number): string {
 }
 
 // "geo:52.52,13.40;u=35" → an OpenStreetMap link so m.location shares open a map
-// instead of rendering as junk text.
-function geoUriToMapUrl(geo: string): string {
-  const m = /geo:([-\d.]+),([-\d.]+)/.exec(geo);
-  if (!m) return geo;
+// instead of rendering as junk text. Returns null for invalid/non-geo URIs so a
+// crafted javascript: geo_uri can never land in <a href>.
+function geoUriToMapUrl(geo: string): string | null {
+  const m = /^geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:[,;]|$)/i.exec(geo.trim());
+  if (!m) return null;
   const [, lat, lon] = m;
-  return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=16/${lat}/${lon}`;
+  return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lon)}#map=16/${encodeURIComponent(lat)}/${encodeURIComponent(lon)}`;
 }
 
 // Shared look for the muted, full-width "tap to retry" timeline markers (start
@@ -940,15 +956,26 @@ export function RoomPanel({
                     Unable to decrypt — this device is missing the keys for this message.
                   </div>
                 ) : m.geoUri ? (
-                  <a
-                    className="msg-file"
-                    href={geoUriToMapUrl(m.geoUri)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <span aria-hidden="true" className="material-symbols-outlined">location_on</span>
-                    <span>{m.body && !m.body.startsWith('[') ? m.body : 'Shared location'}</span>
-                  </a>
+                  (() => {
+                    const mapUrl = geoUriToMapUrl(m.geoUri);
+                    const label = m.body && !m.body.startsWith('[') ? m.body : 'Shared location';
+                    return mapUrl ? (
+                      <a
+                        className="msg-file"
+                        href={mapUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <span aria-hidden="true" className="material-symbols-outlined">location_on</span>
+                        <span>{label}</span>
+                      </a>
+                    ) : (
+                      <span className="msg-file">
+                        <span aria-hidden="true" className="material-symbols-outlined">location_on</span>
+                        <span>{label}</span>
+                      </span>
+                    );
+                  })()
                 ) : m.image && m.image.encrypted ? (
                   <EncryptedImage matrix={matrix} file={m.image.encrypted} alt={m.image.alt} sticker={m.image.sticker} />
                 ) : m.image && m.image.sticker ? (
@@ -986,18 +1013,30 @@ export function RoomPanel({
                     {renderInline(m.caption)}
                   </CollapsibleBody>
                 )}
-                {m.linkPreviews?.map((p, i) => (
-                  <a
-                    key={i}
-                    className="link-preview"
-                    href={p.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {p.image && <img className="link-preview-img" src={p.image} alt="" loading="lazy" />}
-                    {p.title && <span className="link-preview-title">{p.title}</span>}
-                  </a>
-                ))}
+                {m.linkPreviews?.map((p, i) => {
+                  const safeUrl = safeHttpUrl(p.url);
+                  const body = (
+                    <>
+                      {p.image && <img className="link-preview-img" src={p.image} alt="" loading="lazy" />}
+                      {p.title && <span className="link-preview-title">{p.title}</span>}
+                    </>
+                  );
+                  return safeUrl ? (
+                    <a
+                      key={i}
+                      className="link-preview"
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {body}
+                    </a>
+                  ) : (
+                    <div key={i} className="link-preview">
+                      {body}
+                    </div>
+                  );
+                })}
                 {m.edited && (
                   <button
                     type="button"

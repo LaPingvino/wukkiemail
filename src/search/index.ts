@@ -14,23 +14,42 @@ export interface MessageDoc {
 
 export type MessageHit = MessageDoc;
 
+const REQUEST_TIMEOUT_MS = 15_000;
+
 export class SearchIndex {
   private worker: Worker | null = null;
   private nextId = 1;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+  private pending = new Map<number, {
+    resolve: (v: unknown) => void;
+    reject: (e: unknown) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  readonly dbName: string;
 
-  constructor() {
+  constructor(dbName = 'wukkiemail-search') {
+    this.dbName = dbName;
     try {
       this.worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
       this.worker.onmessage = (e: MessageEvent) => {
         const { reqId, hits, error } = e.data ?? {};
         const p = this.pending.get(reqId);
         if (!p) return;
+        clearTimeout(p.timer);
         this.pending.delete(reqId);
         if (error) p.reject(new Error(error));
         else p.resolve(hits ?? true);
       };
-      this.worker.onerror = () => { /* leave pending to time out; non-fatal */ };
+      this.worker.onerror = (ev: ErrorEvent) => {
+        const err = new Error(ev.message || 'Search worker failed');
+        for (const [, p] of this.pending) {
+          clearTimeout(p.timer);
+          p.reject(err);
+        }
+        this.pending.clear();
+      };
+      // Configure the per-account IndexedDB name before any read/write.
+      // Worker postMessage is FIFO so this always runs first.
+      this.worker.postMessage({ type: 'init', reqId: 0, dbName: this.dbName });
     } catch {
       this.worker = null;
     }
@@ -40,7 +59,12 @@ export class SearchIndex {
     if (!this.worker) return Promise.resolve(([] as unknown) as T);
     const reqId = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(reqId, { resolve: resolve as (v: unknown) => void, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(reqId)) {
+          reject(new Error('Search worker timed out'));
+        }
+      }, REQUEST_TIMEOUT_MS);
+      this.pending.set(reqId, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.worker!.postMessage({ ...payload, reqId });
     });
   }
@@ -58,5 +82,31 @@ export class SearchIndex {
 
   clear(): Promise<void> {
     return this.call<void>({ type: 'clear' });
+  }
+
+  async deleteDatabase(): Promise<void> {
+    try {
+      await this.call<void>({ type: 'delete' });
+    } catch {
+      // Fallback: delete directly if worker already died
+      try {
+        await new Promise<void>((resolve) => {
+          const req = window.indexedDB.deleteDatabase(this.dbName);
+          req.onsuccess = req.onerror = req.onblocked = () => resolve();
+        });
+      } catch { /* ignore */ }
+    }
+  }
+
+  destroy(): void {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error('SearchIndex destroyed'));
+    }
+    this.pending.clear();
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
   }
 }

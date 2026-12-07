@@ -7,17 +7,36 @@ import { useEffect, useMemo, useState } from 'react';
 import DOMPurify from 'dompurify';
 import type { JmapSource, JmapEmailFull } from './sources/jmap';
 
+const EMAIL_ALLOWED_TAGS = [
+  'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'cite', 'code', 'col', 'colgroup',
+  'dd', 'del', 'details', 'dfn', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'ins', 'kbd', 'li', 'mark',
+  'ol', 'p', 'pre', 'q', 's', 'samp', 'small', 'span', 'strong', 'sub', 'summary',
+  'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'u', 'ul', 'wbr',
+];
+
+const EMAIL_ALLOWED_ATTR = [
+  'href', 'title', 'alt', 'colspan', 'rowspan', 'align', 'valign', 'width', 'height', 'dir', 'lang', 'start',
+];
+
 function sanitizeEmailHtml(html: string, allowImages: boolean): string {
-  const forbidTags = ['script', 'style', 'iframe', 'object', 'embed', 'link', 'meta'];
-  if (!allowImages) forbidTags.push('img');
+  // Strict allowlist (never a denylist): blocks <video poster>, <audio>, <source srcset>,
+  // <picture>, <svg><image>, <td background>, and <form>/<input>/<button> tracking/phishing vectors.
+  const allowedTags = allowImages ? [...EMAIL_ALLOWED_TAGS, 'img'] : EMAIL_ALLOWED_TAGS;
+  const allowedAttr = allowImages ? [...EMAIL_ALLOWED_ATTR, 'src'] : EMAIL_ALLOWED_ATTR;
   const clean = DOMPurify.sanitize(html, {
-    FORBID_TAGS: forbidTags,
-    FORBID_ATTR: ['style'],
+    ALLOWED_TAGS: allowedTags,
+    ALLOWED_ATTR: allowedAttr,
     ALLOW_DATA_ATTR: false,
+    ALLOWED_URI_REGEXP: /^(?:https?:|mailto:|tel:)/i,
   });
   const tpl = document.createElement('template');
   tpl.innerHTML = clean;
   tpl.content.querySelectorAll('a').forEach((a) => {
+    const href = a.getAttribute('href') ?? '';
+    if (href && !/^(?:https?:|mailto:|tel:)/i.test(href)) {
+      a.removeAttribute('href');
+    }
     a.setAttribute('target', '_blank');
     a.setAttribute('rel', 'noopener noreferrer');
   });
@@ -25,8 +44,7 @@ function sanitizeEmailHtml(html: string, allowImages: boolean): string {
     tpl.content.querySelectorAll('img').forEach((img) => {
       const src = img.getAttribute('src') ?? '';
       // Only https remote images; drop cid:/data:/http: so the toggle can't be
-      // a vector for mixed-content or inline-payload tricks. srcset stripped so
-      // it can't smuggle a non-https source past this check.
+      // a vector for mixed-content or inline-payload tricks.
       if (!/^https:\/\//i.test(src)) { img.remove(); return; }
       img.removeAttribute('srcset');
       img.setAttribute('referrerpolicy', 'no-referrer');
@@ -55,6 +73,11 @@ export function EmailView({ jmap, emailId, onClose }: { jmap: JmapSource; emailI
 
   useEffect(() => {
     let cancelled = false;
+    setEmail(null);
+    setError(null);
+    setReply('');
+    setSendError(null);
+    setSent(false);
     setLoadImages(false); // re-arm the tracking guard for each opened message
     jmap.getEmail(emailId)
       .then((e) => { if (!cancelled) setEmail(e); })

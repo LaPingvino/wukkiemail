@@ -6,6 +6,12 @@
 # mobile browser serve a stale copy (which would reference old asset hashes and
 # pin the old app). Hashed /assets/* are immutable: a new build = a new URL.
 
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: blob: data:; media-src 'self' https: blob:; connect-src 'self' https: wss:; worker-src 'self' blob:; frame-src https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'
+
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 

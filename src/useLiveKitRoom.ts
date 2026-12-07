@@ -8,15 +8,23 @@ import {
   type RemoteTrack, type LocalParticipant, type Participant, type BaseKeyProvider,
 } from 'livekit-client';
 
-function createRoom(e2eeKeyProvider?: BaseKeyProvider): Room {
+interface RoomHandle {
+  room: Room;
+  worker: Worker | null;
+  e2ee: boolean;
+}
+
+function createRoomHandle(e2eeKeyProvider?: BaseKeyProvider): RoomHandle {
   const opts: ConstructorParameters<typeof Room>[0] = { adaptiveStream: true, dynacast: true };
+  let worker: Worker | null = null;
   if (e2eeKeyProvider) {
+    worker = new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), { type: 'module' });
     opts.e2ee = {
       keyProvider: e2eeKeyProvider,
-      worker: new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), { type: 'module' }),
+      worker,
     };
   }
-  return new Room(opts);
+  return { room: new Room(opts), worker, e2ee: !!e2eeKeyProvider };
 }
 
 export interface UseLiveKitRoomOptions {
@@ -32,15 +40,28 @@ export interface UseLiveKitRoomOptions {
 export function useLiveKitRoom({
   url, token, connect, onDisconnected, initialAudio = false, initialVideo = false, e2eeKeyProvider,
 }: UseLiveKitRoomOptions) {
-  const [room, setRoom] = useState(() => createRoom(e2eeKeyProvider));
+  const [handle, setHandle] = useState<RoomHandle>(() => createRoomHandle(e2eeKeyProvider));
+  const room = handle.room;
   const prevHadE2EE = useRef(!!e2eeKeyProvider);
   useEffect(() => {
     const hasE2EE = !!e2eeKeyProvider;
     if (hasE2EE !== prevHadE2EE.current) {
       prevHadE2EE.current = hasE2EE;
-      setRoom(createRoom(e2eeKeyProvider));
+      setHandle((prev) => {
+        try { void prev.room.disconnect(); } catch { /* ignore */ }
+        try { prev.worker?.terminate(); } catch { /* ignore */ }
+        return createRoomHandle(e2eeKeyProvider);
+      });
     }
   }, [e2eeKeyProvider]);
+
+  // Terminate the E2EE Worker whenever the room handle is replaced or unmounted.
+  const latestHandleRef = useRef(handle);
+  latestHandleRef.current = handle;
+  useEffect(() => () => {
+    try { void latestHandleRef.current.room.disconnect(); } catch { /* ignore */ }
+    try { latestHandleRef.current.worker?.terminate(); } catch { /* ignore */ }
+  }, []);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>(ConnectionState.Disconnected);
   const [remoteParticipants, setRemoteParticipants] = useState<RemoteParticipant[]>([]);
@@ -108,13 +129,23 @@ export function useLiveKitRoom({
   useEffect(() => {
     if (!connect || !url || !token) return;
     let cancelled = false;
+    setError(null);
     (async () => {
       try {
+        if (room.options.e2ee) {
+          await room.setE2EEEnabled(true);
+        }
         await room.connect(url, token);
         if (cancelled) { room.disconnect(); return; }
         connectedRef.current = true;
-        if (initialAudio) { try { await room.localParticipant.setMicrophoneEnabled(true); } catch { /* */ } }
-        if (initialVideo) { try { await room.localParticipant.setCameraEnabled(true); } catch { /* */ } }
+        if (initialAudio) {
+          try { await room.localParticipant.setMicrophoneEnabled(true); }
+          catch (e) { if (!cancelled) setError(`Microphone error: ${e instanceof Error ? e.message : String(e)}`); }
+        }
+        if (initialVideo) {
+          try { await room.localParticipant.setCameraEnabled(true); }
+          catch (e) { if (!cancelled) setError(`Camera error: ${e instanceof Error ? e.message : String(e)}`); }
+        }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       }
@@ -129,17 +160,32 @@ export function useLiveKitRoom({
   const toggleMicrophone = useCallback(async () => {
     const next = !room.localParticipant.isMicrophoneEnabled;
     setIsMicEnabled(next);
-    try { await room.localParticipant.setMicrophoneEnabled(next); } catch { setIsMicEnabled(!next); }
+    setError(null);
+    try { await room.localParticipant.setMicrophoneEnabled(next); }
+    catch (e) {
+      setIsMicEnabled(!next);
+      setError(`Microphone error: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }, [room]);
   const toggleCamera = useCallback(async () => {
     const next = !room.localParticipant.isCameraEnabled;
     setIsCamEnabled(next);
-    try { await room.localParticipant.setCameraEnabled(next); } catch { setIsCamEnabled(!next); }
+    setError(null);
+    try { await room.localParticipant.setCameraEnabled(next); }
+    catch (e) {
+      setIsCamEnabled(!next);
+      setError(`Camera error: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }, [room]);
   const toggleScreenShare = useCallback(async () => {
     const next = !room.localParticipant.isScreenShareEnabled;
     setIsScreenShareEnabled(next);
-    try { await room.localParticipant.setScreenShareEnabled(next); } catch { setIsScreenShareEnabled(false); }
+    setError(null);
+    try { await room.localParticipant.setScreenShareEnabled(next); }
+    catch (e) {
+      setIsScreenShareEnabled(false);
+      setError(`Screen share error: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }, [room]);
   const disconnect = useCallback(() => { room.disconnect(); connectedRef.current = false; }, [room]);
 

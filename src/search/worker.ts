@@ -18,11 +18,13 @@ interface Doc {
 }
 
 type Req =
+  | { type: 'init'; reqId: number; dbName: string }
   | { type: 'put'; reqId: number; docs: Doc[] }
   | { type: 'search'; reqId: number; text: string[]; from: string[]; limit: number }
-  | { type: 'clear'; reqId: number };
+  | { type: 'clear'; reqId: number }
+  | { type: 'delete'; reqId: number };
 
-const DB_NAME = 'wukkiemail-search';
+let dbName = 'wukkiemail-search';
 const STORE = 'messages';
 const ctx = self as unknown as Worker;
 
@@ -31,7 +33,7 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE)) {
@@ -40,7 +42,7 @@ function openDb(): Promise<IDBDatabase> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => { dbPromise = null; reject(req.error); };
   });
   return dbPromise;
 }
@@ -97,10 +99,36 @@ async function clear(): Promise<void> {
   });
 }
 
+async function deleteDb(): Promise<void> {
+  if (dbPromise) {
+    try {
+      const db = await dbPromise;
+      db.close();
+    } catch { /* ignore */ }
+    dbPromise = null;
+  }
+  await new Promise<void>((resolve) => {
+    const req = indexedDB.deleteDatabase(dbName);
+    const done = () => resolve();
+    req.onsuccess = done;
+    req.onerror = done;
+    req.onblocked = done;
+  });
+}
+
 ctx.onmessage = async (e: MessageEvent<Req>) => {
   const msg = e.data;
   try {
-    if (msg.type === 'put') {
+    if (msg.type === 'init') {
+      if (msg.dbName && msg.dbName !== dbName) {
+        if (dbPromise) {
+          try { (await dbPromise).close(); } catch { /* ignore */ }
+          dbPromise = null;
+        }
+        dbName = msg.dbName;
+      }
+      ctx.postMessage({ reqId: msg.reqId, ok: true });
+    } else if (msg.type === 'put') {
       await put(msg.docs);
       ctx.postMessage({ reqId: msg.reqId, ok: true });
     } else if (msg.type === 'search') {
@@ -108,6 +136,9 @@ ctx.onmessage = async (e: MessageEvent<Req>) => {
       ctx.postMessage({ reqId: msg.reqId, hits });
     } else if (msg.type === 'clear') {
       await clear();
+      ctx.postMessage({ reqId: msg.reqId, ok: true });
+    } else if (msg.type === 'delete') {
+      await deleteDb();
       ctx.postMessage({ reqId: msg.reqId, ok: true });
     }
   } catch (err) {

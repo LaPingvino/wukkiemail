@@ -24,7 +24,7 @@ import { buildClient, loadCreds, isClassicSync, type MatrixCreds } from '../auth
 import { storePrivateKey } from '../auth/secretStorageKeys';
 import { flavorForRoomMembers } from './bridges';
 import { SearchIndex, type MessageDoc, type MessageHit } from '../search';
-import { decryptAttachment, type EncryptedFile } from '../media';
+import { decryptAttachment, encryptAttachment, type EncryptedFile } from '../media';
 import type { BundleSpec, InboxItem, Source } from './types';
 
 const ISSUE_EVENT = 'eu.kiefte.issue';
@@ -336,9 +336,9 @@ export class MatrixSource implements Source {
   isCryptoPersistent(): boolean { return this.cryptoPersistent; }
   // Our reaction event ids by (targetEventId, key) so toggle-off can redact.
   private selfReactionIds = new Map<string, string>();
-  // Off-thread full-text message index. Lazily filled from loaded
-  // timelines; queried by searchMessages().
-  private search = new SearchIndex();
+  // Off-thread full-text message index, isolated per Matrix account so
+  // switching accounts or signing out never leaks another account's messages.
+  private search: SearchIndex;
   private harvestTimer: ReturnType<typeof setTimeout> | null = null;
   // ── SAS verification state ──
   private verifyReq: VerificationRequest | null = null;
@@ -358,6 +358,13 @@ export class MatrixSource implements Source {
   constructor(creds: MatrixCreds) {
     this.creds = creds;
     this.id = creds.userId;
+    this.search = new SearchIndex(`wukkiemail-search:${creds.userId}`);
+  }
+
+  async clearSearch(): Promise<void> {
+    await this.search.deleteDatabase();
+    // Best-effort remove legacy shared DB from older builds so no stale plaintext lingers.
+    try { window.indexedDB.deleteDatabase('wukkiemail-search'); } catch { /* ignore */ }
   }
 
   static tryRestore(): MatrixSource | null {
@@ -1195,6 +1202,9 @@ export class MatrixSource implements Source {
     this.reorderTimer = undefined;
     if (this.syncStatePollTimer) clearInterval(this.syncStatePollTimer);
     this.syncStatePollTimer = undefined;
+    if (this.harvestTimer) clearTimeout(this.harvestTimer);
+    this.harvestTimer = null;
+    this.search.destroy();
     this.client?.stopClient();
     this.started = false;
   }
@@ -2885,16 +2895,30 @@ export class MatrixSource implements Source {
       setupNewSecretStorage: true,
     });
 
-    // 2) Cross-signing keys. UIA replays the password.
-    await crypto.bootstrapCrossSigning({
-      authUploadDeviceSigningKeys: async (makeRequest) => {
-        await makeRequest({
-          type: 'm.login.password',
-          identifier: { type: 'm.id.user', user: selfId },
-          password,
-        });
-      },
-    });
+    // 2) Cross-signing keys. UIA replays the password. If this step fails
+    // after 4S was already created, surface the newly generated recovery key
+    // in the error so the user can still save it!
+    try {
+      await crypto.bootstrapCrossSigning({
+        authUploadDeviceSigningKeys: async (makeRequest) => {
+          await makeRequest({
+            type: 'm.login.password',
+            identifier: { type: 'm.id.user', user: selfId },
+            password,
+          });
+        },
+      });
+    } catch (e) {
+      const encoded = recoveryKey.encodedPrivateKey ?? '';
+      const baseMsg = e instanceof Error ? e.message : String(e);
+      const err = new Error(
+        encoded
+          ? `Cross-signing upload failed (${baseMsg}), but secret storage was created. Save this recovery key before retrying: ${encoded}`
+          : baseMsg,
+      ) as Error & { recoveryKey?: string };
+      if (encoded) err.recoveryKey = encoded;
+      throw err;
+    }
 
     this.notify();
     return recoveryKey.encodedPrivateKey ?? '';
@@ -3043,26 +3067,42 @@ export class MatrixSource implements Source {
 
   // Upload a file to the homeserver's media repo and send an m.image
   // (or m.file) event referencing it. For images we sniff w/h via an
-  // off-DOM Image so receivers don't get a layout jump.
+  // off-DOM Image so receivers don't get a layout jump. In encrypted rooms,
+  // encrypt the bytes client-side (AES-CTR-256 + SHA-256 v2 EncryptedFile)
+  // before upload so plaintext never touches the media repository.
   async uploadAndSendFile(roomId: string, file: File): Promise<void> {
     if (!this.client) throw new Error('client not started');
     const isImage = file.type.startsWith('image/');
-    const uploadRes = await this.client.uploadContent(file, { type: file.type });
-    const mxc = (uploadRes as { content_uri?: string }).content_uri;
-    if (!mxc) throw new Error('upload returned no content_uri');
-    const content: Record<string, unknown> = {
-      msgtype: isImage ? 'm.image' : 'm.file',
-      body: file.name,
-      url: mxc,
-      info: { mimetype: file.type, size: file.size },
-    };
+    const room = this.client.getRoom(roomId);
+    const isEncryptedRoom = !!room?.hasEncryptionStateEvent?.();
+    const info: Record<string, unknown> = { mimetype: file.type, size: file.size };
     if (isImage) {
       const dims = await readImageDimensions(file);
       if (dims) {
-        const info = content.info as Record<string, unknown>;
         info.w = dims.w;
         info.h = dims.h;
       }
+    }
+    const content: Record<string, unknown> = {
+      msgtype: isImage ? 'm.image' : 'm.file',
+      body: file.name,
+      info,
+    };
+    if (isEncryptedRoom) {
+      const plainBuf = await file.arrayBuffer();
+      const { ciphertext, file: encFile } = await encryptAttachment(plainBuf);
+      const uploadRes = await this.client.uploadContent(ciphertext, {
+        type: 'application/octet-stream',
+        includeFilename: false,
+      });
+      const mxc = (uploadRes as { content_uri?: string }).content_uri;
+      if (!mxc) throw new Error('upload returned no content_uri');
+      content.file = { ...encFile, url: mxc };
+    } else {
+      const uploadRes = await this.client.uploadContent(file, { type: file.type });
+      const mxc = (uploadRes as { content_uri?: string }).content_uri;
+      if (!mxc) throw new Error('upload returned no content_uri');
+      content.url = mxc;
     }
     await this.safeSend(roomId, () => this.client!.sendMessage(roomId, content as never));
   }
@@ -3793,8 +3833,16 @@ export class MatrixSource implements Source {
           .map((p) => {
             const mxc = typeof p['og:image'] === 'string' ? (p['og:image'] as string) : undefined;
             const image = mxc?.startsWith('mxc://') ? this.client!.mxcUrlToHttp(mxc, 400, 400, 'scale') : null;
+            const rawUrl = typeof p['matched_url'] === 'string' ? (p['matched_url'] as string) : undefined;
+            let safeUrl: string | undefined;
+            if (rawUrl) {
+              try {
+                const parsed = new URL(rawUrl);
+                if (parsed.protocol === 'https:' || parsed.protocol === 'http:') safeUrl = parsed.toString();
+              } catch { /* ignore invalid URL */ }
+            }
             return {
-              url: typeof p['matched_url'] === 'string' ? (p['matched_url'] as string) : undefined,
+              url: safeUrl,
               title: typeof p['og:title'] === 'string' ? (p['og:title'] as string) : undefined,
               image: image ?? undefined,
             };

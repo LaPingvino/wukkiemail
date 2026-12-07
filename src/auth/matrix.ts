@@ -125,7 +125,16 @@ export async function discoverHomeserver(serverName: string): Promise<string> {
     if (res.ok) {
       const body = (await res.json()) as { 'm.homeserver'?: { base_url?: string } };
       const base = body['m.homeserver']?.base_url;
-      if (base) return base.replace(/\/$/, '');
+      if (typeof base === 'string') {
+        try {
+          const parsed = new URL(base);
+          if (parsed.protocol === 'https:') {
+            return base.replace(/\/+$/, '');
+          }
+        } catch {
+          // invalid URL in .well-known → ignore and fall through to https://<serverName>
+        }
+      }
     }
   } catch {
     // network error → fall through to default
@@ -179,7 +188,18 @@ export async function buildClient(creds: MatrixCreds): Promise<MatrixClient> {
   if (params.has('reset')) {
     // eslint-disable-next-line no-console
     console.warn('[wukkiemail] ?reset — deleting IndexedDB', dbName);
-    try { window.indexedDB.deleteDatabase(dbName); } catch (e) { console.warn(e); }
+    try {
+      await new Promise<void>((resolve) => {
+        const req = window.indexedDB.deleteDatabase(dbName);
+        let settled = false;
+        const finish = () => { if (!settled) { settled = true; resolve(); } };
+        const timer = setTimeout(finish, 1500);
+        const done = () => { clearTimeout(timer); finish(); };
+        req.onsuccess = done;
+        req.onerror = done;
+        req.onblocked = done;
+      });
+    } catch (e) { console.warn(e); }
     // One-shot: strip the flag so a later manual refresh doesn't wipe + full-
     // resync every time.
     try {

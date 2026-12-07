@@ -28,6 +28,39 @@ function bytesToB64(bytes: ArrayBuffer): string {
   return btoa(bin);
 }
 
+function bytesToB64Url(bytes: ArrayBuffer): string {
+  return bytesToB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Encrypt plaintext bytes into a Matrix v2 EncryptedFile (AES-CTR-256 + SHA-256).
+// Spec: 256-bit random key (base64url JWK), 16-byte counter block with random upper
+// 64 bits and zeroed lower 64 bits, SHA-256 of ciphertext as unpadded standard base64.
+export async function encryptAttachment(
+  plaintext: ArrayBuffer,
+): Promise<{ ciphertext: Blob; file: Omit<EncryptedFile, 'url'> }> {
+  const key = await crypto.subtle.generateKey({ name: 'AES-CTR', length: 256 }, true, ['encrypt']);
+  const iv = new Uint8Array(16);
+  crypto.getRandomValues(iv.subarray(0, 8)); // upper 64 bits random, lower 64 bits = 0 counter
+  const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-CTR', counter: iv, length: 64 }, key, plaintext);
+  const digest = await crypto.subtle.digest('SHA-256', cipherBuf);
+  const rawKey = await crypto.subtle.exportKey('raw', key);
+  return {
+    ciphertext: new Blob([cipherBuf], { type: 'application/octet-stream' }),
+    file: {
+      v: 'v2',
+      key: {
+        kty: 'oct',
+        key_ops: ['encrypt', 'decrypt'],
+        alg: 'A256CTR',
+        k: bytesToB64Url(rawKey),
+        ext: true,
+      },
+      iv: bytesToB64(iv.buffer).replace(/=+$/, ''),
+      hashes: { sha256: bytesToB64(digest).replace(/=+$/, '') },
+    },
+  };
+}
+
 // Decrypt the ciphertext per the encrypted file's key/iv. Verifies the
 // sha256 hash when present. Returns the plaintext bytes.
 export async function decryptAttachment(ciphertext: ArrayBuffer, file: EncryptedFile): Promise<ArrayBuffer> {

@@ -42,13 +42,18 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
       const ownFoci = await discoverOwnFoci(mx);
       if (cancelled) return;
       fociRef.current = ownFoci;
-      const serviceUrl = resolveServiceUrl(mx, roomId, ownFoci, getSfuServiceUrl());
+      const manualFallback = getSfuServiceUrl();
+      const serviceUrl = resolveServiceUrl(mx, roomId, ownFoci, manualFallback);
       if (!serviceUrl) {
         setTokenError('No LiveKit SFU found. Your homeserver doesn’t advertise one (.well-known rtc_foci) — set the lk-jwt-service URL in Settings → Call SFU.');
         return;
       }
+      const trustedUrls = [
+        ...ownFoci.map((f) => f.livekit_service_url).filter((u): u is string => !!u),
+        ...(manualFallback ? [manualFallback] : []),
+      ];
       try {
-        const r = await fetchSfuToken(mx, serviceUrl, roomId);
+        const r = await fetchSfuToken(mx, serviceUrl, roomId, trustedUrls);
         if (!cancelled) setCreds(r);
       } catch (e) {
         if (!cancelled) setTokenError(e instanceof Error ? e.message : String(e));
@@ -108,7 +113,7 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
         </button>
         <div className="call-title">Call · {roomName}</div>
         <span className="call-status">
-          {tokenError ? 'error' : !creds ? 'getting token…' : connecting ? 'connecting…' : `${tiles.length} in call`}
+          {tokenError || lk.error ? 'error' : !creds ? 'getting token…' : connecting ? 'connecting…' : `${tiles.length} in call`}
         </span>
       </header>
 
@@ -122,10 +127,17 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
           </a>
         </div>
       ) : (
-        <div className="call-grid" data-count={Math.min(tiles.length, 9)}>
-          {tiles.map((p) => <CallTile key={p.sid || p.identity} participant={p} isLocal={p === lk.localParticipant} />)}
-          {tiles.length === 0 && <div className="call-empty">{connecting ? 'Connecting…' : 'Waiting for media…'}</div>}
-        </div>
+        <>
+          {lk.error && (
+            <div className="call-error" role="alert" style={{ padding: '8px 14px', margin: '8px 12px 0', borderRadius: 8 }}>
+              <p style={{ margin: 0, fontSize: 13 }}>{lk.error}</p>
+            </div>
+          )}
+          <div className="call-grid" data-count={Math.min(tiles.length, 9)}>
+            {tiles.map((p) => <CallTile key={p.sid || p.identity} participant={p} isLocal={p === lk.localParticipant} />)}
+            {tiles.length === 0 && <div className="call-empty">{connecting ? 'Connecting…' : 'Waiting for media…'}</div>}
+          </div>
+        </>
       )}
 
       <div className="call-controls" role="group" aria-label="Call controls">

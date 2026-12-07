@@ -15,7 +15,18 @@
 // self-contained and type-checked so the contract is proven to fit.
 
 import type { BundleSpec, InboxItem, ItemFlavor, Source } from './types';
-import { SearchIndex, type MessageDoc } from '../search';
+import { SearchIndex, type MessageDoc, type MessageHit } from '../search';
+
+function assertHttpsUrl(raw: string, label: string): string {
+  let parsed: URL;
+  try { parsed = new URL(raw); } catch {
+    throw new Error(`Invalid ${label}: ${raw}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS ${label} (${parsed.protocol}) — bearer tokens require HTTPS`);
+  }
+  return parsed.toString();
+}
 
 export interface JmapCreds {
   sessionUrl: string; // e.g. https://api.fastmail.com/jmap/session
@@ -85,15 +96,22 @@ export class JmapSource implements Source {
   private session: JmapSession | null = null;
   private mailboxes: JmapMailbox[] = [];
   private listeners = new Set<() => void>();
-  // Email bodies feed the SAME 'wukkiemail-search' index the Matrix side uses
-  // (SearchIndex points at one shared IndexedDB), so a single search covers
-  // chat and mail with no merge step — the Matrix-owned cursor scan already
-  // walks our docs. We only harvest; querying stays on MatrixSource.
-  private search = new SearchIndex();
+  // Per-JMAP-account search index so disconnecting mail purges only mail docs
+  // without leaking across Matrix accounts. App merges Matrix + JMAP hits.
+  private search: SearchIndex;
 
   constructor(creds: JmapCreds) {
     this.creds = creds;
     this.id = creds.email ?? creds.sessionUrl;
+    this.search = new SearchIndex(`wukkiemail-search:jmap:${this.id}`);
+  }
+
+  searchMessages(parts: { text: string[]; from: string[] }, limit = 50): Promise<MessageHit[]> {
+    return this.search.search(parts, limit);
+  }
+
+  async clearSearch(): Promise<void> {
+    await this.search.deleteDatabase();
   }
 
   static tryRestore(): JmapSource | null {
@@ -110,7 +128,8 @@ export class JmapSource implements Source {
   // Fetch the JMAP session resource → api url + primary mail account id.
   private async ensureSession(): Promise<JmapSession> {
     if (this.session) return this.session;
-    const res = await fetch(this.creds.sessionUrl, {
+    const sessionUrl = assertHttpsUrl(this.creds.sessionUrl, 'JMAP session URL');
+    const res = await fetch(sessionUrl, {
       headers: { authorization: `Bearer ${this.creds.bearerToken}`, accept: 'application/json' },
     });
     if (!res.ok) throw new Error(`JMAP session ${res.status}`);
@@ -119,9 +138,10 @@ export class JmapSource implements Source {
       primaryAccounts?: Record<string, string>;
       username?: string;
     };
+    const apiUrl = assertHttpsUrl(body.apiUrl, 'JMAP apiUrl');
     const accountId = body.primaryAccounts?.[MAIL_CAP];
     if (!accountId) throw new Error('JMAP account has no mail capability');
-    this.session = { apiUrl: body.apiUrl, accountId, username: body.username };
+    this.session = { apiUrl, accountId, username: body.username };
     return this.session;
   }
 
@@ -186,6 +206,7 @@ export class JmapSource implements Source {
   async stop(): Promise<void> {
     this.session = null;
     this.mailboxes = [];
+    this.search.destroy();
   }
 
   private async refreshMailboxes(): Promise<void> {

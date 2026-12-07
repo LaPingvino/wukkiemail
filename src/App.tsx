@@ -73,7 +73,8 @@ export function App() {
 
   const onSignOut = useCallback(() => {
     if (matrix.kind === 'syncing' || matrix.kind === 'ready') {
-      void matrix.source.stop();
+      const src = matrix.source;
+      void src.clearSearch().catch(() => {}).finally(() => { void src.stop(); });
     }
     clearCreds();
     setMatrix({ kind: 'none' });
@@ -947,9 +948,14 @@ function Inbox({
     if (!matrixSrc || (f.text.length === 0 && f.from.length === 0)) { setMsgHits([]); return; }
     let cancelled = false;
     const t = setTimeout(() => {
-      matrixSrc.searchMessages({ text: f.text, from: f.from }, 100)
-        .then((hits) => {
+      const queries = [
+        matrixSrc.searchMessages({ text: f.text, from: f.from }, 100).catch(() => [] as MessageHit[]),
+        ...(jmapSrc ? [jmapSrc.searchMessages({ text: f.text, from: f.from }, 100).catch(() => [] as MessageHit[])] : []),
+      ];
+      Promise.all(queries)
+        .then((lists) => {
           if (cancelled) return;
+          const hits = lists.flat().sort((a, b) => b.ts - a.ts);
           const roomFilter = { ...EMPTY_FILTER, is: f.is, flavor: f.flavor, status: f.status, inBundle: f.inBundle };
           const itemByRoom = new Map(items.filter((i) => i.flavor !== 'issue').map((i) => [i.id, i]));
           const constrained = isEmptyFilter(roomFilter)
@@ -965,7 +971,7 @@ function Inbox({
         .catch(() => { if (!cancelled) setMsgHits([]); });
     }, 250);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [query, matrixSrc, items, selfMxid]);
+  }, [query, matrixSrc, jmapSrc, items, selfMxid]);
 
   // Android back / browser back closes the topmost modal-ish layer
   // instead of leaving the SPA. Each open pushes a history state; popstate
@@ -2334,7 +2340,7 @@ function Inbox({
           <button type="button" className="config-btn" onClick={() => setSettingsOpen(true)}>Priority tuning…</button>
           <button type="button" className="config-btn" onClick={() => setDoneValuesOpen(true)}>Task "done" statuses…</button>
           {jmapSrc
-            ? <button type="button" className="config-btn" onClick={() => { if (confirm('Disconnect this mail account?')) { clearJmapCreds(); window.location.reload(); } }}>Mail: {jmapEmail} — disconnect</button>
+            ? <button type="button" className="config-btn" onClick={() => { if (confirm('Disconnect this mail account?')) { void jmapSrc.clearSearch().catch(() => {}).finally(() => { clearJmapCreds(); window.location.reload(); }); } }}>Mail: {jmapEmail} — disconnect</button>
             : <button type="button" className="config-btn" onClick={() => setJmapLoginOpen(true)}>Connect mail (JMAP)…</button>}
           {matrixSrc && notifPerm !== 'unsupported' && notifPerm !== 'denied' && (
             <button
