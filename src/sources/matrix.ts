@@ -270,6 +270,21 @@ const MARKER_MAX_TRIES = 6;
 // reordered into its correct origin_server_ts slot. See liveArrival / getRoomTimeline.
 const ORDER_GRACE_MS = 30000;
 
+export interface SyncStatusInfo {
+  state: string | null;
+  mode: 'sliding' | 'classic' | 'starting';
+  lastSyncAt: number | null;
+  error: { message: string; errcode?: string; httpStatus?: number; at: number } | null;
+  authFailed: boolean;
+  progress: {
+    allLoaded: number;
+    allTotal: number;
+    spacesLoaded: number;
+    spacesTotal: number;
+    catchingUp: boolean;
+  } | null;
+}
+
 export class MatrixSource implements Source {
   readonly kind = 'matrix' as const;
   readonly id: string;
@@ -277,7 +292,10 @@ export class MatrixSource implements Source {
   private client: MatrixClient | null = null;
   private started = false;
   private listeners = new Set<() => void>();
+  private errorListeners = new Set<(message: string) => void>();
   private syncState: string | null = null;
+  private lastSyncAt: number | null = null;
+  private lastSyncError: { message: string; errcode?: string; httpStatus?: number; at: number } | null = null;
   // True when the crypto store is IndexedDB-backed (keys persist across loads).
   private cryptoPersistent = false;
   // Incoming MatrixRTC calls (a call is active in a joined room and we're not
@@ -394,6 +412,13 @@ export class MatrixSource implements Source {
   subscribe(cb: () => void): () => void {
     this.listeners.add(cb);
     return () => { this.listeners.delete(cb); };
+  }
+  onError(cb: (message: string) => void): () => void {
+    this.errorListeners.add(cb);
+    return () => { this.errorListeners.delete(cb); };
+  }
+  private reportError(message: string): void {
+    for (const cb of this.errorListeners) cb(message);
   }
   // Raw client for the native call view (MatrixRTC + SFU live on the SDK).
   getClient(): MatrixClient | null { return this.client ?? null; }
@@ -769,6 +794,8 @@ export class MatrixSource implements Source {
     } catch (e) {
       // eslint-disable-next-line no-console
       console.warn('[wukkiemail] account-data PUT failed; kept local value', e);
+      const msg = e instanceof Error ? e.message : String(e);
+      this.reportError(`Couldn’t sync changes to server (${msg}) — kept locally.`);
     }
   }
 
@@ -794,6 +821,30 @@ export class MatrixSource implements Source {
   getSyncState(): string | null { return this.syncState; }
   isInitialSyncComplete(): boolean {
     return this.syncState === 'PREPARED' || this.syncState === 'SYNCING';
+  }
+  getSyncInfo(): SyncStatusInfo {
+    const mode: SyncStatusInfo['mode'] = !this.started
+      ? 'starting'
+      : this.slidingSync
+        ? 'sliding'
+        : this.client
+          ? 'classic'
+          : 'starting';
+    const progress = this.client?.getSlidingSyncProgress?.() ?? null;
+    const err = this.lastSyncError;
+    const authFailed = !!err && (
+      err.errcode === 'M_UNKNOWN_TOKEN'
+      || err.errcode === 'M_USER_DEACTIVATED'
+      || err.httpStatus === 401
+    );
+    return {
+      state: this.syncState,
+      mode,
+      lastSyncAt: this.lastSyncAt,
+      error: err,
+      authFailed,
+      progress,
+    };
   }
 
   // Debug snapshot — what does the client see right now?
@@ -947,17 +998,26 @@ export class MatrixSource implements Source {
       // eslint-disable-next-line no-console
       console.info('[wukkiemail] sync ->', state, { prev });
       this.syncState = state;
+      if (state === 'PREPARED' || state === 'SYNCING') {
+        this.lastSyncAt = Date.now();
+        this.lastSyncError = null;
+        if (state === 'PREPARED' || prev !== 'SYNCING') {
+          // First full state is ready — harvest loaded message bodies into
+          // the search index. Cheap to repeat (upsert by event id).
+          this.harvestSearchDocs();
+        }
+      } else if (state === 'ERROR' || state === 'RECONNECTING' || state === 'STOPPED') {
+        const rawErr = (data as { error?: { message?: string; errcode?: string; httpStatus?: number; data?: { errcode?: string } } } | undefined)?.error;
+        if (rawErr) {
+          const message = rawErr.message || String(rawErr);
+          const errcode = rawErr.errcode ?? rawErr.data?.errcode;
+          const httpStatus = rawErr.httpStatus;
+          this.lastSyncError = { message, errcode, httpStatus, at: Date.now() };
+          // eslint-disable-next-line no-console
+          console.warn('[wukkiemail] sync', state, { message, errcode, httpStatus });
+        }
+      }
       this.notify();
-      if (state === 'PREPARED' || (state === 'SYNCING' && prev !== 'SYNCING')) {
-        // First full state is ready — harvest loaded message bodies into
-        // the search index. Cheap to repeat (upsert by event id).
-        this.harvestSearchDocs();
-      }
-      if (state === 'ERROR') {
-        const err = (data as { error?: { message?: string } })?.error?.message ?? 'unknown';
-        // eslint-disable-next-line no-console
-        console.warn('[wukkiemail] sync ERROR:', err);
-      }
     });
     // Belt-and-suspenders: poll the SDK's getSyncState() every 2s in case
     // our listener is the part that's broken — at least the UI updates.
@@ -2505,7 +2565,7 @@ export class MatrixSource implements Source {
   // recovery key, hand it to the SDK to decrypt SSSS, and let
   // bootstrapCrossSigning(setupNewCrossSigning=false) fetch + trust
   // the existing master keys.
-  async verifyWithRecoveryKey(recoveryKey: string): Promise<void> {
+  async verifyWithRecoveryKey(recoveryKey: string): Promise<{ warning?: string }> {
     if (!this.client) throw new Error('client not started');
     const crypto = await this.ensureCrypto();
     // decodeRecoveryKey isn't re-exported from the package root — deep path.
@@ -2556,6 +2616,7 @@ export class MatrixSource implements Source {
     // left cross-signing un-imported ("no existing cross-signing key").
     await crypto.bootstrapCrossSigning({});
     await crypto.bootstrapSecretStorage({});
+    let warning: string | undefined;
     try {
       await crypto.checkKeyBackupAndEnable?.();
       await crypto.loadSessionBackupPrivateKeyFromSecretStorage?.();
@@ -2565,8 +2626,10 @@ export class MatrixSource implements Source {
     } catch (e) {
       // eslint-disable-next-line no-console
       console.warn('[wukkiemail] key backup restore failed (cross-signing may still have imported)', e);
+      warning = `Device verified, but key backup restore failed: ${e instanceof Error ? e.message : String(e)}`;
     }
     this.notify();
+    return { warning };
   }
 
   // ── SAS (emoji) device verification ─────────────────────────────────
@@ -2943,7 +3006,7 @@ export class MatrixSource implements Source {
       if (status?.isCrossSigningVerified()) return 'unverified';
       return 'setup';
     } catch {
-      return 'setup';
+      return 'unverified';
     }
   }
 
@@ -3107,26 +3170,74 @@ export class MatrixSource implements Source {
     await this.safeSend(roomId, () => this.client!.sendMessage(roomId, content as never));
   }
 
-  // Drop any failed local echoes from a room: removes the phantom "sent"
-  // message from view AND clears the SDK send queue (a not_sent event blocks
-  // subsequent sends in that room until cancelled). Called after a send fails.
+  // Drop ONLY genuinely-failed (NOT_SENT) local echoes from a room. Never drops
+  // QUEUED sends that are still in flight.
   cancelFailedEvents(roomId: string): void {
     if (!this.client) return;
     const room = this.client.getRoom(roomId);
     if (!room) return;
-    // Snapshot: getPendingEvents() returns the LIVE pendingEventList, and
-    // cancelPendingEvent splices it synchronously — iterating the live array
-    // skips the element right after every removal. Two stuck events are the
-    // NORM here (the original blocker + our own just-rejected echo land
-    // adjacent), so without the copy this cleared only every other one.
-    const evs = [...(room.getPendingEvents?.() ?? room.getLiveTimeline().getEvents())];
+    const evs = [...(room.getPendingEvents?.() ?? [])];
     for (const ev of evs) {
       const st = (ev as unknown as { status?: string }).status;
-      if (st === 'not_sent' || st === 'queued') {
+      if (st === 'not_sent') {
         try { this.client.cancelPendingEvent(ev); } catch { /* already gone */ }
       }
     }
     this.notify();
+  }
+
+  hasFailedEvents(roomId: string): boolean {
+    if (!this.client) return false;
+    const room = this.client.getRoom(roomId);
+    if (!room) return false;
+    return (room.getPendingEvents?.() ?? []).some(
+      (ev) => (ev as unknown as { status?: string }).status === 'not_sent',
+    );
+  }
+
+  async retryPendingEvent(roomId: string, eventId: string): Promise<void> {
+    if (!this.client) throw new Error('client not started');
+    const room = this.client.getRoom(roomId);
+    if (!room) throw new Error('room not found');
+    const ev = (room.getPendingEvents?.() ?? []).find((e) => e.getId() === eventId);
+    if (!ev) return;
+    try {
+      await this.client.resendEvent(ev, room);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/encrypt|state wasn't up to date|unknown room/i.test(msg)) {
+        await this.ensureSendReady(roomId);
+        await this.client.resendEvent(ev, room);
+      } else {
+        throw e;
+      }
+    } finally {
+      this.notify();
+    }
+  }
+
+  discardPendingEvent(roomId: string, eventId: string): void {
+    if (!this.client) return;
+    const room = this.client.getRoom(roomId);
+    if (!room) return;
+    const ev = (room.getPendingEvents?.() ?? []).find((e) => e.getId() === eventId);
+    if (!ev) return;
+    try { this.client.cancelPendingEvent(ev); } catch { /* already gone */ }
+    this.notify();
+  }
+
+  async retryDecryptEvent(roomId: string, eventId: string): Promise<boolean> {
+    if (!this.client) return false;
+    const crypto = this.client.getCrypto?.();
+    if (!crypto) return false;
+    const room = this.client.getRoom(roomId);
+    const ev = room?.findEventById?.(eventId);
+    if (!ev) return false;
+    try {
+      await ev.attemptDecryption(crypto as Parameters<MatrixEvent['attemptDecryption']>[0], { isRetry: true });
+    } catch { /* error stays on event */ }
+    this.notify();
+    return ev.getType() !== 'm.room.encrypted' && !ev.isDecryptionFailure?.();
   }
 
   // Clear ONLY genuinely-failed (NOT_SENT) local echoes in a room. Unlike
@@ -3675,11 +3786,10 @@ export class MatrixSource implements Source {
       }
       if (type !== 'm.room.message' && type !== 'm.room.encrypted' && type !== 'm.sticker') continue;
       if (ev.isRedacted?.()) continue;
-      // Hide failed/cancelled local echoes — showing them looks as if the
-      // message sent. The composer keeps the text (and the queue is cleared
-      // via cancelFailedEvents) so the user can retry.
+      // Hide cancelled local echoes, but KEEP failed (not_sent) echoes visible
+      // so the user sees what didn't send and can Retry or Discard inline.
       const st = (ev as unknown as { status?: string }).status;
-      if (st === 'not_sent' || st === 'cancelled') continue;
+      if (st === 'cancelled') continue;
       // Skip the edit events themselves — they're applied via editIdx.
       // RELATIONS MUST COME FROM THE ORIGINAL CONTENT. Once the SDK aggregates an
       // edit, getContent() returns the replacement's `m.new_content`, which per spec
@@ -3746,6 +3856,10 @@ export class MatrixSource implements Source {
         msgtype,
         // Still in flight (local echo) — shown muted until the server echo lands.
         pending: st === 'sending' || st === 'queued' || undefined,
+        failed: st === 'not_sent' || undefined,
+        failReason: st === 'not_sent'
+          ? ((ev as unknown as { error?: { message?: string } }).error?.message || undefined)
+          : undefined,
       };
       // Structured reply preview, resolved from the replied-to event if it's
       // loaded (else senderName/body stay empty and we show a bare "Reply").
@@ -3763,6 +3877,12 @@ export class MatrixSource implements Source {
       msg.notice = msgtype === 'm.notice' || undefined;
       msg.utd = type === 'm.room.encrypted' || undefined; // decrypted events report their real type
       if (msg.utd) {
+        const failReason = (ev as unknown as { decryptionFailureReason?: string }).decryptionFailureReason;
+        if (typeof failReason === 'string' && failReason) {
+          msg.utdReason = failReason;
+        } else if (typeof content.body === 'string' && content.body.includes('Unable to decrypt')) {
+          msg.utdReason = content.body;
+        }
         // Auto-retry the decrypt once per event: a boot-time race can leave an
         // event stuck as UTD even though its key IS in the store (decrypt ran
         // before the key landed). attemptDecryption, NOT decryptEventIfNeeded —
@@ -4082,10 +4202,13 @@ export interface TimelineMessage {
   stateLines?: string[]; // chronological human one-liners (capped; see stateCount for the true total)
   stateCount?: number;   // total changes in the run (may exceed stateLines.length)
   pending?: boolean; // local echo still sending/queued — render muted until the server echo replaces it
+  failed?: boolean;  // local echo with status === 'not_sent' — render inline Retry / Discard
+  failReason?: string;
   senderAvatarUrl?: string; // sender's avatar (per-message avatar column)
   emote?: boolean;   // m.emote (/me) — render "* sender body"
   notice?: boolean;  // m.notice — render visually distinct (bot/automated)
   utd?: boolean;     // m.room.encrypted that didn't decrypt — render an "unable to decrypt" placeholder
+  utdReason?: string;
   geoUri?: string;   // m.location geo: URI
   image?: { url: string; alt: string; w?: number; h?: number; encrypted?: EncryptedFile; sticker?: boolean };
   file?: { url: string; name: string; mimetype?: string; size?: number; encrypted?: EncryptedFile };
@@ -4165,8 +4288,10 @@ function computePriority(room: Room, flavor: string, isDm: boolean, isUnread: bo
 function rendersInRoomView(ev: MatrixEvent): boolean {
   if (ev.isState()) return false;
   if (ev.isRedacted?.()) return false;
-  if (ev.isDecryptionFailure?.()) return false; // UTD — nothing to show
   const type = ev.getType();
+  // Count undecryptable encrypted messages as visible/unread so encrypted chats
+  // don't look silently read or get skipped by Next Unread when keys are missing.
+  if (type === 'm.room.encrypted' || ev.isDecryptionFailure?.()) return true;
   if (type === 'm.sticker') return true;
   if (type === 'm.room.message') {
     const body = (ev.getContent() as { body?: string }).body;

@@ -28,15 +28,18 @@ export function IssuePanel({
   void tick;
   const [comment, setComment] = useState('');
   const [posting, setPosting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const postComment = async () => {
     const body = comment.trim();
     if (!body || posting) return;
     setPosting(true);
+    setActionError(null);
     try {
       await matrix.commentOnIssue(roomId, issueId, body, markdownToHtml(body));
       setComment('');
     } catch (e) {
       console.warn('[wukkiemail] commentOnIssue failed', e);
+      setActionError(`Couldn’t post comment: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setPosting(false);
     }
@@ -59,8 +62,12 @@ export function IssuePanel({
     ?? schema.fields.find((f) => f.type === 'enum' && f.values?.length);
 
   const save = async (key: string, value: unknown) => {
+    setActionError(null);
     try { await matrix.updateIssue(roomId, issueId, { [key]: value }); }
-    catch (e) { console.warn('[wukkiemail] updateIssue failed', e); }
+    catch (e) {
+      console.warn('[wukkiemail] updateIssue failed', e);
+      setActionError(`Couldn’t update ${key}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   return (
@@ -73,6 +80,12 @@ export function IssuePanel({
         onSaveTitle={schema.fields.some((f) => f.key === 'title') ? (v) => void save('title', v) : undefined}
       />
       <div className="issue-body">
+        {actionError && (
+          <div className="inline-error" role="alert">
+            <span>{actionError}</span>
+            <button type="button" className="status-strip-dismiss" aria-label="Dismiss error" onClick={() => setActionError(null)}>×</button>
+          </div>
+        )}
         {statusField && statusField.values && (
           <div className="status-chips">
             {statusField.values.map((v) => (

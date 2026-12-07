@@ -818,12 +818,99 @@ body {
   font-size: 13px; color: var(--muted);
 }
 .sync-banner-spinner {
-  width: 14px; height: 14px; border-radius: 50%;
+  width: 14px; height: 14px; border-radius: 50%; flex: 0 0 auto;
   border: 2px solid var(--md-sys-color-outline-variant, #cbd5e1);
   border-top-color: var(--md-sys-color-primary, #6750a4);
   animation: wm-spin 0.8s linear infinite;
 }
 @keyframes wm-spin { to { transform: rotate(360deg); } }
+
+/* Honest top-of-inbox sync / offline / error strip. Quiet when healthy;
+   surfaces real connection state, room catch-up progress, or failures. */
+.status-strip {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 14px; margin: 6px 12px 2px;
+  border-radius: 12px;
+  font-size: 13px; line-height: 1.35;
+  background: var(--md-sys-color-surface-container, var(--card));
+  color: var(--ink);
+  border: 1px solid var(--md-sys-color-outline-variant, var(--border));
+}
+.status-strip .material-symbols-outlined { font-size: 18px; flex: 0 0 auto; }
+.status-strip-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.status-strip-warn {
+  background: var(--md-sys-color-secondary-container, var(--card));
+  color: var(--md-sys-color-on-secondary-container, var(--ink));
+}
+.status-strip-error {
+  background: var(--md-sys-color-error-container, #ffdad6);
+  color: var(--md-sys-color-on-error-container, #410002);
+  border-color: var(--md-sys-color-error, #ba1a1a);
+}
+.status-strip-btn {
+  flex: 0 0 auto;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer;
+}
+.status-strip-dismiss {
+  flex: 0 0 auto;
+  border: none; background: transparent; color: inherit;
+  font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 6px;
+}
+
+.topbar-settings-btn { position: relative; }
+.topbar-alert-dot {
+  position: absolute; top: 6px; right: 6px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--md-sys-color-error, #ba1a1a);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+.msg-failed {
+  border-left: 3px solid var(--md-sys-color-error, #ba1a1a);
+  padding-left: 10px;
+}
+.msg-failed-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 6px; font-size: 12px;
+  color: var(--md-sys-color-error, #ba1a1a);
+}
+.msg-failed-bar .material-symbols-outlined { font-size: 16px; }
+.msg-utd-actions {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; flex-wrap: wrap;
+}
+.msg-inline-btn {
+  border: 1px solid currentColor; background: transparent; color: inherit;
+  border-radius: 999px; padding: 2px 9px; font: inherit; font-size: 12px;
+  font-weight: 600; cursor: pointer;
+}
+
+.inline-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; margin-bottom: 10px; border-radius: 10px;
+  font-size: 13px;
+  background: var(--md-sys-color-error-container, #ffdad6);
+  color: var(--md-sys-color-on-error-container, #410002);
+  border: 1px solid var(--md-sys-color-error, #ba1a1a);
+}
+
+.wm-toast-stack {
+  position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+  z-index: 60; display: flex; flex-direction: column; gap: 8px;
+  max-width: min(460px, calc(100vw - 32px)); width: max-content;
+}
+.wm-toast {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-radius: 12px; font-size: 13px;
+  background: var(--md-sys-color-inverse-surface, #313033);
+  color: var(--md-sys-color-inverse-on-surface, #f4eff4);
+  box-shadow: 0 4px 14px rgba(0,0,0,0.22);
+}
 
 .connect {
   display: grid; gap: 16px;

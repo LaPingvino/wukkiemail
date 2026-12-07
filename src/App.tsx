@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState, useCallback, useRef, useTransition } from
 import type { BundleSpec, ItemFlavor } from './sources/types';
 import type { MessageHit } from './search';
 import { parseQuery, matchItem, EMPTY_FILTER, isEmptyFilter } from './filter';
-import { loginWithPassword, saveCreds, clearCreds, listSlots, setActiveSlot, getActiveSlot, isLiteStorage, setLiteStorage, isClassicSync, setClassicSync } from './auth/matrix';
-import { MatrixSource } from './sources/matrix';
+import { loginWithPassword, saveCreds, clearCreds, listSlots, setActiveSlot, getActiveSlot, isLiteStorage, setLiteStorage, wasLiteStorageAutoSwitched, isClassicSync, setClassicSync } from './auth/matrix';
+import { MatrixSource, type SyncStatusInfo } from './sources/matrix';
 import { IssuePanel } from './IssuePanel';
 import { RoomPanel } from './RoomPanel';
 import { NewTaskSheet } from './NewTaskSheet';
@@ -783,8 +783,25 @@ function Inbox({
   const [cryptoStatus, setCryptoStatus] = useState<'none' | 'setup' | 'unverified' | 'verified'>('none');
   const [hasEncRoom, setHasEncRoom] = useState(false);
   const [cryptoPersistent, setCryptoPersistent] = useState(true);
-  // Refresh ticker: bumped every 60s so snoozed items re-evaluate
-  // around their due time without an explicit per-snooze timer.
+  const [online, setOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+  const [syncInfo, setSyncInfo] = useState<SyncStatusInfo | null>(null);
+  const [jmapError, setJmapError] = useState<string | null>(null);
+  const [liteAutoNotice, setLiteAutoNotice] = useState<boolean>(() => wasLiteStorageAutoSwitched());
+  const [busyInvites, setBusyInvites] = useState<Set<string>>(() => new Set());
+  const [toasts, setToasts] = useState<Array<{ id: number; message: string }>>([]);
+  const toastSeqRef = useRef(1);
+  const pushToast = useCallback((message: string) => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 6500);
+  }, []);
+  const jmapItemsRef = useRef<InboxItem[]>([]);
+  const refreshMatrixRef = useRef<(() => void) | null>(null);
+  const refreshJmapRef = useRef<(() => Promise<void>) | null>(null);
+  // Refresh ticker: bumped every 60s so snoozed items re-evaluate around their
+  // due time without tearing down sync listeners or respawning the startup poller.
   const [refreshTick, setRefreshTick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setRefreshTick((n) => n + 1), 60_000);
@@ -793,6 +810,20 @@ function Inbox({
 
   const matrixSrc = matrix.kind === 'syncing' || matrix.kind === 'ready' ? matrix.source : null;
   const selfMxid = matrixSrc?.id ?? null;
+
+  useEffect(() => {
+    const onOnline = () => {
+      setOnline(true);
+      matrixSrc?.bumpSync();
+    };
+    const onOffline = () => setOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [matrixSrc]);
 
 
   useEffect(() => {
@@ -808,8 +839,9 @@ function Inbox({
     };
     void refresh();
     const unsub = matrixSrc.subscribe(() => void refresh());
-    return () => { cancelled = true; unsub(); };
-  }, [matrixSrc]);
+    const unsubErr = matrixSrc.onError((msg) => pushToast(msg));
+    return () => { cancelled = true; unsub(); unsubErr(); };
+  }, [matrixSrc, pushToast]);
 
   // Track incoming calls (active call in a joined room we haven't joined).
   useEffect(() => {
@@ -829,89 +861,122 @@ function Inbox({
   useEffect(() => {
     let cancelled = false;
     if (!matrixSrc) {
-      setItems([]); setLoading(false);
+      setItems([]); setLoading(false); setSyncInfo(null);
+      jmapItemsRef.current = [];
+      refreshMatrixRef.current = null;
+      refreshJmapRef.current = null;
       return;
     }
-    const refresh = () => {
-      if (!cancelled) setSyncing(!matrixSrc.isInitialSyncComplete());
-      // Merge Matrix items with JMAP mail items (if a mail account is
-      // connected). JMAP items get the shared triage overlay so pin/snooze/
-      // unread work across sources. Sort by priority desc, then ts desc.
-      (async () => {
-        const matrixItems = await matrixSrc.listItems(null);
-        let all = matrixItems;
-        if (jmapSrc) {
-          try {
-            const ji = matrixSrc.applyExternalTriage(await jmapSrc.listItems(null));
-            all = [...matrixItems, ...ji];
-            const mb = await jmapSrc.listBundles();
-            if (!cancelled) setMailBundles(mb);
-          } catch (e) {
-            // eslint-disable-next-line no-console
-            console.warn('[wukkiemail] jmap listItems failed', e);
-          }
-        }
-        if (cancelled) return;
-        const sorted = all.slice().sort((a, b) => (b.priority - a.priority) || (b.ts - a.ts));
-        // While the initial sync is still running the SDK store may briefly
-        // report zero rooms (rehydrating from IndexedDB). Don't blow away the
-        // cached list we're already showing — that's what made the inbox flash
-        // empty (and get covered by the "Syncing…" notice) right after it had
-        // loaded instantly from cache. Keep the cache until real data lands or
-        // the sync completes; the bottom banner signals work-in-progress.
-        if (sorted.length === 0 && !matrixSrc.isInitialSyncComplete()) {
-          setLoading(false);
-          return;
-        }
-        // Until the initial sync is complete, MERGE the (partial) result into what's
-        // already shown so a semi-hydrated sliding-sync result doesn't collapse the
-        // inbox to almost-empty. Once complete, replace wholesale (authoritative —
-        // drops rooms that genuinely went away).
-        const complete = matrixSrc.isInitialSyncComplete();
-        setItems((prev) => {
-          const next = complete ? sorted : mergeItems(prev, sorted);
-          saveCachedItems(next);
-          return next;
-        });
+    const mergeAndApply = (matrixItems: InboxItem[]) => {
+      if (cancelled) return;
+      const jmapWithTriage = jmapItemsRef.current.length > 0
+        ? matrixSrc.applyExternalTriage(jmapItemsRef.current)
+        : [];
+      const all = jmapWithTriage.length > 0 ? [...matrixItems, ...jmapWithTriage] : matrixItems;
+      const sorted = all.slice().sort((a, b) => (b.priority - a.priority) || (b.ts - a.ts));
+      const complete = matrixSrc.isInitialSyncComplete();
+      if (sorted.length === 0 && !complete) {
         setLoading(false);
-      })().catch((e) => {
-        // eslint-disable-next-line no-console
-        console.warn('[wukkiemail] listItems failed', e);
-        if (!cancelled) setLoading(false);
+        return;
+      }
+      setItems((prev) => {
+        const next = complete ? sorted : mergeItems(prev, sorted);
+        saveCachedItems(next);
+        return next;
       });
-      matrixSrc.listBundles().then((bs) => { if (!cancelled) setSpaceBundles(bs); });
-      if (!cancelled) setSpaceTree(matrixSrc.getSpaceTree());
-      if (!cancelled) setManualBundles(matrixSrc.getManualBundles());
-      if (!cancelled) setHiddenBundles(matrixSrc.getHiddenBundles());
-      if (!cancelled) setPinnedBundleKeys(matrixSrc.getPinnedBundleKeys());
+      setLoading(false);
     };
-    refresh();
+    const refreshMatrix = () => {
+      if (cancelled) return;
+      setSyncing(!matrixSrc.isInitialSyncComplete());
+      setSyncInfo(matrixSrc.getSyncInfo());
+      matrixSrc.listItems(null)
+        .then((matrixItems) => mergeAndApply(matrixItems))
+        .catch((e) => {
+          // eslint-disable-next-line no-console
+          console.warn('[wukkiemail] listItems failed', e);
+          if (!cancelled) setLoading(false);
+        });
+      matrixSrc.listBundles().then((bs) => { if (!cancelled) setSpaceBundles(bs); });
+      setSpaceTree(matrixSrc.getSpaceTree());
+      setManualBundles(matrixSrc.getManualBundles());
+      setHiddenBundles(matrixSrc.getHiddenBundles());
+      setPinnedBundleKeys(matrixSrc.getPinnedBundleKeys());
+    };
+    const refreshJmap = async () => {
+      if (!jmapSrc || cancelled) return;
+      try {
+        const [ji, mb] = await Promise.all([jmapSrc.listItems(null), jmapSrc.listBundles()]);
+        if (cancelled) return;
+        jmapItemsRef.current = ji;
+        setMailBundles(mb);
+        setJmapError(null);
+        refreshMatrix();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        // eslint-disable-next-line no-console
+        console.warn('[wukkiemail] jmap refresh failed', e);
+        if (!cancelled) setJmapError(msg);
+      }
+    };
+    refreshMatrixRef.current = refreshMatrix;
+    refreshJmapRef.current = refreshJmap;
+
+    refreshMatrix();
     let pending = false;
-    const onChange = () => {
+    const onMatrixChange = () => {
       if (pending) return;
       pending = true;
-      requestAnimationFrame(() => { pending = false; refresh(); });
+      requestAnimationFrame(() => { pending = false; refreshMatrix(); });
     };
-    const unsub = matrixSrc.subscribe(onChange);
-    // Start the JMAP source (idempotent enough — start() re-fetches session)
-    // and refresh when it signals changes.
+    const unsub = matrixSrc.subscribe(onMatrixChange);
+
+    // Start JMAP once per source and poll mail gently every 2 minutes (only
+    // when visible), instead of hitting JMAP on every Matrix event or 3s timer.
     let unsubJmap: (() => void) | undefined;
+    let jmapTimer: ReturnType<typeof setInterval> | undefined;
     if (jmapSrc) {
-      jmapSrc.start().then(() => { if (!cancelled) refresh(); }).catch((e) => console.warn('[wukkiemail] jmap start failed', e));
-      unsubJmap = jmapSrc.subscribe(onChange);
+      jmapSrc.start()
+        .then(() => { if (!cancelled) void refreshJmap(); })
+        .catch((e) => {
+          const msg = e instanceof Error ? e.message : String(e);
+          // eslint-disable-next-line no-console
+          console.warn('[wukkiemail] jmap start failed', e);
+          if (!cancelled) setJmapError(msg);
+        });
+      unsubJmap = jmapSrc.subscribe(() => { void refreshJmap(); });
+      jmapTimer = setInterval(() => {
+        if (!cancelled && document.visibilityState === 'visible') void refreshJmap();
+      }, 120_000);
+    } else {
+      jmapItemsRef.current = [];
+      setMailBundles([]);
+      setJmapError(null);
     }
-    // Belt-and-suspenders: poll every 3s for 60s so any missed event still
-    // pulls in items.
+
+    // One-shot startup belt-and-suspenders: stops as soon as initial sync
+    // completes (or after 30s) and ONLY touches local Matrix state (never JMAP).
     const startedAt = Date.now();
     const poller = setInterval(() => {
-      if (cancelled || Date.now() - startedAt > 60_000) {
+      if (cancelled || matrixSrc.isInitialSyncComplete() || Date.now() - startedAt > 30_000) {
         clearInterval(poller);
         return;
       }
-      refresh();
+      refreshMatrix();
     }, 3_000);
-    return () => { cancelled = true; unsub(); unsubJmap?.(); clearInterval(poller); };
-  }, [matrixSrc, jmapSrc, refreshTick]);
+    return () => {
+      cancelled = true;
+      unsub();
+      unsubJmap?.();
+      clearInterval(poller);
+      if (jmapTimer) clearInterval(jmapTimer);
+    };
+  }, [matrixSrc, jmapSrc]);
+
+  // Re-evaluate snoozed item visibility once a minute without tearing down sync.
+  useEffect(() => {
+    if (refreshTick > 0) refreshMatrixRef.current?.();
+  }, [refreshTick]);
 
   const counts = useMemo(() => {
     const total = new Map<BundleKey, number>();
@@ -1935,27 +2000,41 @@ function Inbox({
             type="button"
             className="invite-accept"
             title="Accept invite"
+            disabled={busyInvites.has(it.id)}
             onClick={async (e) => {
               e.preventDefault(); e.stopPropagation();
               const r = itemRoomId(it.id);
-              if (!r) return;
+              if (!r || busyInvites.has(it.id)) return;
+              setBusyInvites((prev) => new Set(prev).add(it.id));
               try { await matrixSrc.acceptInvite(r); setSelectedRoom(r); }
-              catch (err) { console.warn('[wukkiemail] acceptInvite failed', err); }
+              catch (err) {
+                console.warn('[wukkiemail] acceptInvite failed', err);
+                pushToast(`Couldn’t accept invite: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusyInvites((prev) => { const n = new Set(prev); n.delete(it.id); return n; });
+              }
             }}
           >
-            <span aria-hidden="true" className="material-symbols-outlined">check</span> Accept
+            <span aria-hidden="true" className="material-symbols-outlined">check</span> {busyInvites.has(it.id) ? 'Joining…' : 'Accept'}
           </button>
           <button
             type="button"
             className="invite-decline"
             aria-label="Decline invite"
             title="Decline invite"
+            disabled={busyInvites.has(it.id)}
             onClick={async (e) => {
               e.preventDefault(); e.stopPropagation();
               const r = itemRoomId(it.id);
-              if (!r) return;
+              if (!r || busyInvites.has(it.id)) return;
+              setBusyInvites((prev) => new Set(prev).add(it.id));
               try { await matrixSrc.rejectInvite(r); }
-              catch (err) { console.warn('[wukkiemail] rejectInvite failed', err); }
+              catch (err) {
+                console.warn('[wukkiemail] rejectInvite failed', err);
+                pushToast(`Couldn’t decline invite: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusyInvites((prev) => { const n = new Set(prev); n.delete(it.id); return n; });
+              }
             }}
           >
             <span aria-hidden="true" className="material-symbols-outlined">close</span>
@@ -1968,15 +2047,22 @@ function Inbox({
             type="button"
             className="invite-accept"
             title="Join room"
+            disabled={busyInvites.has(it.id)}
             onClick={async (e) => {
               e.preventDefault(); e.stopPropagation();
               const r = itemRoomId(it.id);
-              if (!r) return;
+              if (!r || busyInvites.has(it.id)) return;
+              setBusyInvites((prev) => new Set(prev).add(it.id));
               try { await matrixSrc.acceptInvite(r); setSelectedRoom(r); }
-              catch (err) { console.warn('[wukkiemail] join failed', err); }
+              catch (err) {
+                console.warn('[wukkiemail] join failed', err);
+                pushToast(`Couldn’t join room: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusyInvites((prev) => { const n = new Set(prev); n.delete(it.id); return n; });
+              }
             }}
           >
-            <span aria-hidden="true" className="material-symbols-outlined">add</span> Join
+            <span aria-hidden="true" className="material-symbols-outlined">add</span> {busyInvites.has(it.id) ? 'Joining…' : 'Join'}
           </button>
         </div>
       ) : matrixSrc && (
@@ -2370,6 +2456,9 @@ function Inbox({
             onClick={() => { setClassicSync(!isClassicSync()); window.location.reload(); }}
           >
             Sync: {isClassicSync() ? 'classic /sync' : 'sliding (auto)'}
+            {syncInfo?.state
+              ? ` · ${syncInfo.state}${syncInfo.progress && syncInfo.progress.allTotal > 0 ? ` (${syncInfo.progress.allLoaded}/${syncInfo.progress.allTotal})` : ''}`
+              : ''}
           </button>
           <button
             type="button"
@@ -2432,6 +2521,7 @@ function Inbox({
                 title={refreshNote ?? 'Refresh (re-fetch everything, incl. missed invites)'}
                 onClick={() => {
                   const hard = matrixSrc.hardRefresh();
+                  void refreshJmapRef.current?.();
                   setRefreshNote(hard ? 'Refreshing…' : 'Just refreshed — try again in a moment');
                   setTimeout(() => setRefreshNote(null), 3000);
                 }}
@@ -2443,13 +2533,16 @@ function Inbox({
             {settingsInTopBar && (
               <button
                 type="button"
-                className={`hamburger ${settingsOverlayOpen ? 'on' : ''}`}
-                aria-label="Settings and accounts"
+                className={`hamburger topbar-settings-btn ${settingsOverlayOpen ? 'on' : ''}`}
+                aria-label={`Settings and accounts${cryptoStatus !== 'verified' && hasEncRoom ? ', encryption needs attention' : ''}`}
                 aria-pressed={settingsOverlayOpen}
-                title="Settings & accounts"
+                title={cryptoStatus !== 'verified' && hasEncRoom ? 'Settings & accounts — encryption needs attention' : 'Settings & accounts'}
                 onClick={() => { setSettingsOverlayOpen((o) => !o); setConfigOpen(true); }}
               >
                 <span aria-hidden="true" className="material-symbols-outlined">settings</span>
+                {cryptoStatus !== 'verified' && hasEncRoom && (
+                  <span className="topbar-alert-dot" aria-hidden="true" />
+                )}
               </button>
             )}
           </div>
@@ -2463,6 +2556,74 @@ function Inbox({
             </div>
           )}
         </div>
+        {(() => {
+          const isErrState = syncInfo?.state === 'ERROR' || syncInfo?.state === 'RECONNECTING' || syncInfo?.state === 'STOPPED';
+          const prog = syncInfo?.progress;
+          const isCatchingUp = !!(syncing || prog?.catchingUp);
+          const modeLabel = syncInfo?.mode === 'sliding' ? 'sliding sync' : syncInfo?.mode === 'classic' ? 'classic sync' : 'connecting';
+          const errDetail = syncInfo?.error
+            ? (syncInfo.error.httpStatus
+              ? `HTTP ${syncInfo.error.httpStatus}: ${syncInfo.error.message}`
+              : syncInfo.error.message)
+            : 'Connection interrupted';
+          if (syncInfo?.authFailed) {
+            return (
+              <div className="status-strip status-strip-error" role="alert">
+                <span aria-hidden="true" className="material-symbols-outlined">error</span>
+                <span className="status-strip-text">Session expired ({syncInfo.error?.errcode ?? '401'}) — sign in again to resume syncing.</span>
+                <button type="button" className="status-strip-btn" onClick={onSignOut}>Sign in again</button>
+              </div>
+            );
+          }
+          if (!online) {
+            return (
+              <div className="status-strip status-strip-warn" role="status" aria-live="polite">
+                <span aria-hidden="true" className="material-symbols-outlined">cloud_off</span>
+                <span className="status-strip-text">Offline — showing cached conversations. Sync resumes when back online.</span>
+              </div>
+            );
+          }
+          if (isErrState) {
+            return (
+              <div className="status-strip status-strip-error" role="alert">
+                <span aria-hidden="true" className="material-symbols-outlined">sync_problem</span>
+                <span className="status-strip-text">
+                  {syncInfo?.state === 'RECONNECTING' ? 'Reconnecting' : 'Sync error'} — {errDetail}
+                </span>
+                <button type="button" className="status-strip-btn" onClick={() => matrixSrc?.bumpSync()}>Retry</button>
+              </div>
+            );
+          }
+          if (isCatchingUp && !loading) {
+            const countsText = prog && prog.allTotal > 0
+              ? ` (${prog.allLoaded}/${prog.allTotal} rooms)`
+              : '';
+            return (
+              <div className="status-strip" role="status" aria-live="polite">
+                <span className="sync-banner-spinner" aria-hidden="true" />
+                <span className="status-strip-text">
+                  {syncing ? 'Syncing conversations' : 'Catching up'}{countsText} · {modeLabel}
+                </span>
+              </div>
+            );
+          }
+          return null;
+        })()}
+        {jmapError && (
+          <div className="status-strip status-strip-warn" role="alert">
+            <span aria-hidden="true" className="material-symbols-outlined">mail_off</span>
+            <span className="status-strip-text">Mail sync error: {jmapError}</span>
+            <button type="button" className="status-strip-btn" onClick={() => void refreshJmapRef.current?.()}>Retry</button>
+            <button type="button" className="status-strip-dismiss" aria-label="Dismiss mail error" onClick={() => setJmapError(null)}>×</button>
+          </div>
+        )}
+        {liteAutoNotice && (
+          <div className="status-strip status-strip-warn" role="status">
+            <span aria-hidden="true" className="material-symbols-outlined">storage</span>
+            <span className="status-strip-text">Local database failed to open — switched to Lite storage (sync kept in memory).</span>
+            <button type="button" className="status-strip-dismiss" aria-label="Dismiss storage notice" onClick={() => setLiteAutoNotice(false)}>×</button>
+          </div>
+        )}
         {matrixSrc && (
           <div className="pinned-bar" role="list" aria-label="Pinned and priority conversations">
             <button
@@ -2671,12 +2832,6 @@ function Inbox({
             )}
           </div>
         )}
-        {syncing && !loading && (
-          <div className="sync-banner" role="status" aria-live="polite">
-            <span className="sync-banner-spinner" aria-hidden="true" />
-            <span>Syncing your conversations…</span>
-          </div>
-        )}
       </main>
       {selectedIssue && matrixSrc && (
         <IssuePanel
@@ -2744,6 +2899,7 @@ function Inbox({
             onOpenThread={(rootId) => setOpenThread({ roomId: selectedRoom, rootId })}
             onOpenProfile={(uid) => setSelectedProfile({ userId: uid, roomId: selectedRoom })}
             onOpenSettings={() => setRoomSettings(selectedRoom)}
+            onOpenEncryption={() => setEncryptionOpen(true)}
             onOpenRoom={(rid) => setSelectedRoom(rid)}
             incomingCall={incomingCalls[0]}
             onPickUp={(rid, name) => { matrixSrc.setActiveCallRoom(rid); setCallRoom({ roomId: rid, name }); }}
@@ -3002,7 +3158,10 @@ function Inbox({
           onCreateSpace={async (name) => {
             setBundleSheet(null);
             try { await matrixSrc.createSpace(name); }
-            catch (e) { console.warn('[wukkiemail] createSpace failed', e); }
+            catch (e) {
+              console.warn('[wukkiemail] createSpace failed', e);
+              pushToast(`Couldn’t create space: ${e instanceof Error ? e.message : String(e)}`);
+            }
           }}
           onDelete={async (id) => {
             const next = manualBundles.filter((x) => x.id !== id);
@@ -3137,6 +3296,23 @@ function Inbox({
           >
             <span aria-hidden="true" className="material-symbols-outlined">{fabMenuOpen ? 'close' : 'add'}</span>
           </button>
+        </div>
+      )}
+      {toasts.length > 0 && (
+        <div className="wm-toast-stack" role="status" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className="wm-toast">
+              <span>{t.message}</span>
+              <button
+                type="button"
+                className="status-strip-dismiss"
+                aria-label="Dismiss notification"
+                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+              >
+                ×
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

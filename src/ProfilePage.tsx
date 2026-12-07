@@ -36,12 +36,18 @@ export function ProfilePage({
   const [pinned, setPinned] = useState(() => (dmRoom ? matrix.isRoomPinned(dmRoom) : false));
   // Re-sync the toggle if the resolved DM room changes (async profile fill).
   useEffect(() => { setPinned(dmRoom ? matrix.isRoomPinned(dmRoom) : false); }, [matrix, dmRoom]);
+  const [pinError, setPinError] = useState<string | null>(null);
   const togglePin = async () => {
     if (!dmRoom) return;
     const next = !pinned;
     setPinned(next); // optimistic
+    setPinError(null);
     try { await matrix.setPinned(`matrix:${dmRoom}`, next); }
-    catch (e) { setPinned(!next); console.warn('[wukkiemail] pin toggle failed', e); }
+    catch (e) {
+      setPinned(!next);
+      console.warn('[wukkiemail] pin toggle failed', e);
+      setPinError(`Couldn’t update pin: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
   const name = profile?.displayName ?? userId;
   const presence = profile?.presence;
@@ -59,6 +65,12 @@ export function ProfilePage({
         </div>
       </header>
       <div className="issue-body" style={{ maxWidth: 560, margin: '0 auto', width: '100%' }}>
+        {pinError && (
+          <div className="inline-error" role="alert">
+            <span>{pinError}</span>
+            <button type="button" className="status-strip-dismiss" aria-label="Dismiss error" onClick={() => setPinError(null)}>×</button>
+          </div>
+        )}
         <div className="profile-hero">
           {profile?.avatarUrl
             ? <img className="profile-avatar" src={profile.avatarUrl} alt="" />

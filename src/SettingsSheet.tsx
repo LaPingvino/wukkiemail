@@ -72,10 +72,15 @@ export function SettingsSheet({
     </label>
   );
 
+  const [saveError, setSaveError] = useState<string | null>(null);
   const save = async () => {
     setSaving(true);
+    setSaveError(null);
     try { await matrix.setWeights(w); onClose(); }
-    catch (e) { console.warn('[wukkiemail] setWeights failed', e); }
+    catch (e) {
+      console.warn('[wukkiemail] setWeights failed', e);
+      setSaveError(`Couldn’t save weights: ${e instanceof Error ? e.message : String(e)}`);
+    }
     finally { setSaving(false); }
   };
 
@@ -92,6 +97,12 @@ export function SettingsSheet({
           </button>
         </header>
         <div className="sheet-body">
+          {saveError && (
+            <div className="inline-error" role="alert">
+              <span>{saveError}</span>
+              <button type="button" className="status-strip-dismiss" aria-label="Dismiss error" onClick={() => setSaveError(null)}>×</button>
+            </div>
+          )}
           <p style={{ color: 'var(--muted)', fontSize: 13, margin: 0 }}>
             Higher = the inbox stream pulls this kind of item up; lower = it
             sinks. 0 turns that signal off. Bridge & bot are penalties.

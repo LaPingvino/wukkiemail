@@ -160,6 +160,7 @@ export function RoomPanel({
   onOpenThread,
   onOpenProfile,
   onOpenSettings,
+  onOpenEncryption,
   onOpenRoom,
   headerExtra,
 }: {
@@ -191,6 +192,8 @@ export function RoomPanel({
   onOpenProfile?: (userId: string) => void;
   // Open this room's settings (header button). Undefined in thread view.
   onOpenSettings?: () => void;
+  // Open encryption / key backup setup from a UTD placeholder.
+  onOpenEncryption?: () => void;
   // Navigate to another room — used by the tombstone banner to follow an upgraded
   // room to its replacement. Undefined leaves the banner informational only.
   onOpenRoom?: (roomId: string) => void;
@@ -236,8 +239,6 @@ export function RoomPanel({
       await matrix.uploadAndSendFile(roomId, file);
     } catch (e) {
       setSendError(e instanceof Error ? e.message : String(e));
-      // Drop the failed echo so it doesn't look sent and doesn't block the queue.
-      matrix.cancelFailedEvents(roomId);
     } finally {
       setUploading(false);
     }
@@ -395,13 +396,9 @@ export function RoomPanel({
   // need `limit` lives in the separate effect below.
   useEffect(() => {
     // Under sliding sync the room may be outside the window — subscribe so its
-    // full timeline loads (no-op on classic sync).
+    // full timeline loads (no-op on classic sync). Failed sends remain visible
+    // inline with explicit Retry / Discard controls instead of being silently dropped.
     matrix.subscribeRoom(roomId);
-    // Preventive: drain any stale failed (NOT_SENT) echoes left over from a
-    // previous session/crash before the user types. A single stuck event wedges
-    // every send in this room ("Event blocked by other events not yet sent"),
-    // and there's no UI to retry them — so opening the room is where we clear them.
-    matrix.clearStuckSends(roomId);
     void matrix.markRoomRead(roomId);
   }, [matrix, roomId, threadRootId]);
 
@@ -463,6 +460,7 @@ export function RoomPanel({
     } catch (e) {
       // eslint-disable-next-line no-console
       console.warn('[wukkiemail] loadOlder failed', e);
+      setSendError(`Couldn’t load older messages: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setLoadingOlder(false);
     }
@@ -483,6 +481,7 @@ export function RoomPanel({
     } catch (e) {
       // eslint-disable-next-line no-console
       console.warn('[wukkiemail] retry loadOlder failed', e);
+      setSendError(`Couldn’t load older messages: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setLoadingOlder(false);
     }
@@ -643,10 +642,15 @@ export function RoomPanel({
       try { localStorage.removeItem(draftKeyRef.current); } catch { /* ignore */ }
     } catch (e) {
       setSendError(e instanceof Error ? e.message : String(e));
-      // Remove the failed echo (so it doesn't look sent / block the queue).
-      // The composer still holds `body`, so the user can edit and retry.
-      matrix.cancelFailedEvents(roomId);
-      setComposerValue(body, true);
+      // If a failed local echo is now rendered inline in the timeline (with
+      // Retry / Discard controls), clear the composer so the user doesn't send
+      // a duplicate; otherwise restore `body` so nothing typed is lost.
+      if (matrix.hasFailedEvents(roomId)) {
+        setComposerValue('', true);
+        try { localStorage.removeItem(draftKeyRef.current); } catch { /* ignore */ }
+      } else {
+        setComposerValue(body, true);
+      }
     } finally {
       setSending(false);
       sendingRef.current = false;
@@ -904,7 +908,7 @@ export function RoomPanel({
               <li
                 data-msg-idx={i}
                 data-event-id={m.id}
-                className={[i === msgCursor ? 'msg-cursor' : '', m.pending ? 'msg-pending' : '', grouped ? 'msg-grouped' : ''].filter(Boolean).join(' ') || undefined}
+                className={[i === msgCursor ? 'msg-cursor' : '', m.pending ? 'msg-pending' : '', m.failed ? 'msg-failed' : '', grouped ? 'msg-grouped' : ''].filter(Boolean).join(' ') || undefined}
                 style={{
                   // Name only the recent tail so a reorder FLIP stays cheap; deep
                   // history (which doesn't move) is left to the root cross-fade.
@@ -926,7 +930,7 @@ export function RoomPanel({
                       : <span className="msg-avatar msg-avatar-fallback" aria-hidden="true">{(m.senderName || '?').slice(0, 1).toUpperCase()}</span>}
                     <strong>{m.senderName}</strong>
                   </button>
-                  <span className="ts">{m.pending ? 'Sending…' : new Date(m.ts).toLocaleString()}</span>
+                  <span className="ts">{m.failed ? 'Failed to send' : m.pending ? 'Sending…' : new Date(m.ts).toLocaleString()}</span>
                 </div>
                 )}
                 {m.replyTo && (
@@ -953,7 +957,26 @@ export function RoomPanel({
                 {m.utd ? (
                   <div className="comment-body msg-utd">
                     <span aria-hidden="true" className="material-symbols-outlined">lock</span>
-                    Unable to decrypt — this device is missing the keys for this message.
+                    <span>
+                      Unable to decrypt{m.utdReason ? ` — ${m.utdReason}` : ' — this device is missing the keys for this message.'}
+                    </span>
+                    <span className="msg-utd-actions">
+                      <button
+                        type="button"
+                        className="msg-inline-btn"
+                        onClick={async () => {
+                          const ok = await matrix.retryDecryptEvent(roomId, m.id);
+                          if (!ok) setSendError('Keys for this message still aren’t available on this device. Try verifying or restoring key backup.');
+                        }}
+                      >
+                        Retry
+                      </button>
+                      {onOpenEncryption && (
+                        <button type="button" className="msg-inline-btn" onClick={onOpenEncryption}>
+                          Verify / restore keys
+                        </button>
+                      )}
+                    </span>
                   </div>
                 ) : m.geoUri ? (
                   (() => {
@@ -1065,7 +1088,7 @@ export function RoomPanel({
                       key={r.key}
                       type="button"
                       className={`reaction ${r.selfReacted ? 'self' : ''}`}
-                      onClick={() => void matrix.toggleReaction(roomId, m.id, r.key)}
+                      onClick={() => void matrix.toggleReaction(roomId, m.id, r.key).catch((e) => setSendError(`Reaction failed: ${e instanceof Error ? e.message : String(e)}`))}
                       title={r.reactors && r.reactors.length > 0
                         ? `${r.reactors.join(', ')}${r.count > r.reactors.length ? ` +${r.count - r.reactors.length} more` : ''}`
                         : (r.selfReacted ? 'Remove your reaction' : 'Add your reaction')}
@@ -1081,7 +1104,7 @@ export function RoomPanel({
                       Reading, copying and deleting still work. */}
                   {!tombstone && (
                     <ReactionAdder
-                      onAdd={(key) => void matrix.toggleReaction(roomId, m.id, key)}
+                      onAdd={(key) => void matrix.toggleReaction(roomId, m.id, key).catch((e) => setSendError(`Reaction failed: ${e instanceof Error ? e.message : String(e)}`))}
                       customEmojis={customEmojis}
                       mxcToHttp={(mxc) => matrix.mxcToHttp(mxc, 32, 32)}
                     />
@@ -1155,7 +1178,10 @@ export function RoomPanel({
                         // eslint-disable-next-line no-alert
                         if (!confirm(m.senderId === selfId ? 'Delete this message?' : 'Remove this message?')) return;
                         try { await matrix.redactMessage(roomId, m.id); }
-                        catch (e) { console.warn('[wukkiemail] redact failed', e); }
+                        catch (e) {
+                          console.warn('[wukkiemail] redact failed', e);
+                          setSendError(`Couldn’t delete message: ${e instanceof Error ? e.message : String(e)}`);
+                        }
                       }}
                     >
                       <span aria-hidden="true" className="material-symbols-outlined">delete</span>
@@ -1176,10 +1202,34 @@ export function RoomPanel({
                     )}
                   </div>
                 )}
-                {/* Delivery: own messages that have echoed back (not pending) but
-                    nobody has read yet get a single 'sent' tick. Once read, the
+                {m.failed && (
+                  <div className="msg-failed-bar" role="alert">
+                    <span aria-hidden="true" className="material-symbols-outlined">error_outline</span>
+                    <span>Not sent{m.failReason ? ` — ${m.failReason}` : ''}</span>
+                    <button
+                      type="button"
+                      className="msg-inline-btn"
+                      onClick={async () => {
+                        setSendError(null);
+                        try { await matrix.retryPendingEvent(roomId, m.id); }
+                        catch (e) { setSendError(`Retry failed: ${e instanceof Error ? e.message : String(e)}`); }
+                      }}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="msg-inline-btn"
+                      onClick={() => matrix.discardPendingEvent(roomId, m.id)}
+                    >
+                      Discard
+                    </button>
+                  </div>
+                )}
+                {/* Delivery: own messages that have echoed back (not pending/failed)
+                    but nobody has read yet get a single 'sent' tick. Once read, the
                     read-by avatars above are the indicator. */}
-                {m.senderId === selfId && !m.pending && (!m.readBy || m.readBy.length === 0) && (
+                {m.senderId === selfId && !m.pending && !m.failed && (!m.readBy || m.readBy.length === 0) && (
                   <span className="msg-status" title="Sent" aria-label="Sent">
                     <span aria-hidden="true" className="material-symbols-outlined">done</span>
                   </span>
@@ -1302,7 +1352,10 @@ export function RoomPanel({
             stickers={stickers}
             mxcToHttp={(mxc) => matrix.mxcToHttp(mxc, 128, 128)}
             onClose={() => setStickerOpen(false)}
-            onPick={(s) => { setStickerOpen(false); void matrix.sendSticker(roomId, s.shortcode, s.mxc); }}
+            onPick={(s) => {
+              setStickerOpen(false);
+              void matrix.sendSticker(roomId, s.shortcode, s.mxc).catch((e) => setSendError(`Sticker failed: ${e instanceof Error ? e.message : String(e)}`));
+            }}
           />
         )}
         <md-outlined-text-field

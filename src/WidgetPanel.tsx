@@ -120,6 +120,7 @@ export function WidgetPanel({ matrix, roomId, roomName, onClose }: {
     });
   }, [widgets]);
 
+  const [actionError, setActionError] = useState<string | null>(null);
   const selected = widgets.find((w) => w.id === selectedId) ?? null;
 
   const add = async () => {
@@ -128,19 +129,25 @@ export function WidgetPanel({ matrix, roomId, roomName, onClose }: {
     let name = addName.trim();
     if (!name) { try { name = new URL(url).hostname; } catch { name = 'Widget'; } }
     setBusy(true);
+    setActionError(null);
     try {
       await matrix.addWidget(roomId, url, name);
       setAddUrl(''); setAddName(''); setAdding(false);
     } catch (e) {
       // eslint-disable-next-line no-console
       console.warn('[wukkiemail] addWidget failed', e);
+      setActionError(`Couldn’t add widget: ${e instanceof Error ? e.message : String(e)}`);
     } finally { setBusy(false); }
   };
 
   const remove = async (id: string) => {
     if (!confirm('Remove this widget from the room?')) return;
+    setActionError(null);
     try { await matrix.removeWidget(roomId, id); }
-    catch (e) { console.warn('[wukkiemail] removeWidget failed', e); }
+    catch (e) {
+      console.warn('[wukkiemail] removeWidget failed', e);
+      setActionError(`Couldn’t remove widget: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   return (
@@ -156,6 +163,12 @@ export function WidgetPanel({ matrix, roomId, roomName, onClose }: {
           </button>
         )}
       </header>
+      {actionError && (
+        <div className="inline-error" role="alert" style={{ margin: '8px 12px 0' }}>
+          <span>{actionError}</span>
+          <button type="button" className="status-strip-dismiss" aria-label="Dismiss error" onClick={() => setActionError(null)}>×</button>
+        </div>
+      )}
 
       {widgets.length > 0 && (
         <div className="widget-tabs" role="tablist">

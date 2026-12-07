@@ -19,14 +19,17 @@ export function EncryptionSetup({ matrix, onDone }: { matrix: MatrixSource; onDo
   const [existingKey, setExistingKey] = useState('');
   const [phase, setPhase] = useState<'enter' | 'working' | 'done' | 'error'>('enter');
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const verify = async () => {
     if (!existingKey.trim()) return;
     setPhase('working');
     setError(null);
+    setWarning(null);
     try {
-      await matrix.verifyWithRecoveryKey(existingKey);
+      const res = await matrix.verifyWithRecoveryKey(existingKey);
+      setWarning(res?.warning ?? null);
       setPhase('done');
       setRecoveryKey(null);
     } catch (e) {
@@ -109,7 +112,11 @@ export function EncryptionSetup({ matrix, onDone }: { matrix: MatrixSource; onDo
       {phase === 'done' && !recoveryKey && (
         <>
           <p style={{ margin: 0, color: 'var(--md-sys-color-primary)' }}><strong>This device is verified.</strong></p>
-          <p style={{ color: 'var(--muted)', fontSize: 13, margin: 0 }}>Encrypted history should start decrypting as the SDK catches up.</p>
+          {warning ? (
+            <p role="alert" style={{ color: 'var(--md-sys-color-error)', fontSize: 13, margin: 0 }}>{warning}</p>
+          ) : (
+            <p style={{ color: 'var(--muted)', fontSize: 13, margin: 0 }}>Encrypted history should start decrypting as the SDK catches up.</p>
+          )}
           {onDone && <button type="button" className="sheet-submit" onClick={onDone} style={{ justifySelf: 'end' }}>Done</button>}
         </>
       )}

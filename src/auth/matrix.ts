@@ -79,6 +79,10 @@ export function saveCreds(c: MatrixCreds): void {
 // the size/quota failures some devices hit. Auto-enabled after a persistent
 // IndexedDB failure so we stop retrying a broken store every load.
 const LITE_STORAGE_KEY = 'wukkiemail.liteStorage';
+let liteStorageAutoSwitched = false;
+export function wasLiteStorageAutoSwitched(): boolean {
+  return liteStorageAutoSwitched;
+}
 export function isLiteStorage(): boolean {
   try { return localStorage.getItem(LITE_STORAGE_KEY) === '1'; } catch { return false; }
 }
@@ -273,6 +277,7 @@ export async function buildClient(creds: MatrixCreds): Promise<MatrixClient> {
         // Persisting the sync store is failing on this device — remember it so
         // future loads skip IndexedDB for sync entirely (straight to memory),
         // instead of paying the failed-startup cost every time.
+        liteStorageAutoSwitched = true;
         setLiteStorage(true);
         const mem = new MemoryStore({ localStorage: window.localStorage });
         (client as unknown as { store: MemoryStore }).store = mem;
