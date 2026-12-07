@@ -1,17 +1,29 @@
 // Native MatrixRTC-over-LiveKit call — ported from cinny-wally's
 // PersistentCallContainer + LiveKitVideoGrid (our own code, no EC).
 //
-// Joins the MatrixRTCSession (publishes call.member + manages E2EE keys),
-// fetches an SFU token, connects LiveKit, and renders participant tiles with
-// mic/cam/screen/hangup controls.
+// Joins the MatrixRTCSession (publishes call.member with multi_sfu + manages
+// E2EE keys), fetches an SFU token on our own SFU, subscribes to any remote
+// members' SFUs, connects LiveKit, and renders participant tiles with controls.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ConnectionState, Track, type Participant } from 'livekit-client';
+import { ConnectionState, Room, RoomEvent, Track, type Participant, type RemoteParticipant } from 'livekit-client';
 import { MatrixRTCSessionEvent } from 'matrix-js-sdk/lib/matrixrtc/MatrixRTCSession.js';
 import type { MatrixSource } from './sources/matrix';
 import { useLiveKitRoom } from './useLiveKitRoom';
 import { MatrixKeyProvider } from './MatrixKeyProvider';
-import { fetchSfuToken, discoverOwnFoci, resolveServiceUrl, fociPreferredFor } from './sfu';
+import {
+  fetchSfuToken,
+  discoverOwnFoci,
+  resolveOwnServiceUrl,
+  resolveRemoteServiceUrls,
+  fociPreferredFor,
+} from './sfu';
 import { buildCallUrl, getSfuServiceUrl } from './call';
+
+interface RemoteSfuEntry {
+  serviceUrl: string;
+  room: Room;
+  worker: Worker | null;
+}
 
 export function CallView({ matrix, roomId, roomName, onClose }: {
   matrix: MatrixSource;
@@ -21,11 +33,24 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
 }) {
   const mx = matrix.getClient();
   const [creds, setCreds] = useState<{ url: string; jwt: string } | null>(null);
+  const [ownFoci, setOwnFoci] = useState<Awaited<ReturnType<typeof discoverOwnFoci>> | null>(null);
+  const [ownServiceUrl, setOwnServiceUrl] = useState<string>('');
   const [tokenError, setTokenError] = useState<string | null>(null);
-  const [keyProvider] = useState(() => new MatrixKeyProvider());
+  const [remoteSfuParticipants, setRemoteSfuParticipants] = useState<RemoteParticipant[]>([]);
+  // Fresh MatrixKeyProvider per roomId so keys from a previous call never replay
+  // into a new call session.
+  const keyProvider = useMemo(() => new MatrixKeyProvider(), [roomId]);
   const isEncrypted = !!mx?.getRoom(roomId)?.hasEncryptionStateEvent?.();
+  const rtcSessionRef = useRef<ReturnType<NonNullable<typeof mx>['matrixRTC']['getRoomSession']> | null>(null);
 
-  const fociRef = useRef<Awaited<ReturnType<typeof discoverOwnFoci>>>([]);
+  // Reset call state whenever roomId changes.
+  useEffect(() => {
+    setCreds(null);
+    setOwnFoci(null);
+    setOwnServiceUrl('');
+    setTokenError(null);
+    setRemoteSfuParticipants([]);
+  }, [roomId]);
 
   // Suppress the incoming-call prompt for the room we're actively in.
   useEffect(() => {
@@ -33,23 +58,24 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
     return () => matrix.setActiveCallRoom(null);
   }, [matrix, roomId]);
 
-  // 1) Discover the SFU (well-known rtc_foci, else the manual fallback URL),
-  // then fetch the LiveKit token for this room.
+  // 1) Discover own homeserver's SFU (.well-known rtc_foci, else manual fallback),
+  // then fetch our publish LiveKit token from OUR own SFU (multi_sfu).
   useEffect(() => {
     if (!mx) { setTokenError('Not signed in'); return; }
     let cancelled = false;
     (async () => {
-      const ownFoci = await discoverOwnFoci(mx);
+      const discovered = await discoverOwnFoci(mx);
       if (cancelled) return;
-      fociRef.current = ownFoci;
+      setOwnFoci(discovered);
       const manualFallback = getSfuServiceUrl();
-      const serviceUrl = resolveServiceUrl(mx, roomId, ownFoci, manualFallback);
+      const serviceUrl = resolveOwnServiceUrl(discovered, manualFallback);
       if (!serviceUrl) {
         setTokenError('No LiveKit SFU found. Your homeserver doesn’t advertise one (.well-known rtc_foci) — set the lk-jwt-service URL in Settings → Call SFU.');
         return;
       }
+      setOwnServiceUrl(serviceUrl);
       const trustedUrls = [
-        ...ownFoci.map((f) => f.livekit_service_url).filter((u): u is string => !!u),
+        ...discovered.map((f) => f.livekit_service_url).filter((u): u is string => !!u),
         ...(manualFallback ? [manualFallback] : []),
       ];
       try {
@@ -62,29 +88,32 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
     return () => { cancelled = true; };
   }, [mx, roomId]);
 
-  // 2) Join the MatrixRTC session (call.member membership + E2EE key bridge).
+  // 2) Join the MatrixRTC session AFTER ownFoci has been discovered (never
+  // publishing foci_preferred: []), advertising multi_sfu.
   useEffect(() => {
-    if (!mx) return;
+    if (!mx || ownFoci === null) return;
     const room = mx.getRoom(roomId);
     if (!room) return;
     const rtc = mx.matrixRTC.getRoomSession(room);
+    rtcSessionRef.current = rtc;
     const onKey = (key: Uint8Array, keyIndex: number, participantId: string) => {
       void keyProvider.setEncryptionKey(key, keyIndex, participantId);
     };
     if (isEncrypted) rtc.on(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);
     rtc.joinRoomSession(
-      fociPreferredFor(roomId, fociRef.current, getSfuServiceUrl()),
-      { type: 'livekit', focus_selection: 'oldest_membership' } as never,
+      fociPreferredFor(roomId, ownFoci, getSfuServiceUrl()),
+      { type: 'livekit', focus_selection: 'multi_sfu' } as never,
       { manageMediaKeys: isEncrypted, useExperimentalToDeviceTransport: true } as never,
     );
     if (isEncrypted) rtc.reemitEncryptionKeys?.();
     return () => {
       if (isEncrypted) rtc.off(MatrixRTCSessionEvent.EncryptionKeyChanged, onKey);
+      rtcSessionRef.current = null;
       void rtc.leaveRoomSession();
     };
-  }, [mx, roomId, isEncrypted, keyProvider]);
+  }, [mx, roomId, ownFoci, isEncrypted, keyProvider]);
 
-  // 3) Connect LiveKit.
+  // 3) Connect LiveKit on our own SFU.
   const lk = useLiveKitRoom({
     url: creds?.url ?? '',
     token: creds?.jwt ?? '',
@@ -95,12 +124,126 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
     onDisconnected: onClose,
   });
 
+  // Re-emit encryption keys once LiveKit connects so late joiners receive them.
+  useEffect(() => {
+    if (lk.connectionState === ConnectionState.Connected && isEncrypted) {
+      rtcSessionRef.current?.reemitEncryptionKeys?.();
+    }
+  }, [lk.connectionState, isEncrypted]);
+
+  // 4) Subscribe-only connections to federated members' remote SFUs (multi_sfu).
+  useEffect(() => {
+    if (!mx || !creds || !ownServiceUrl) {
+      setRemoteSfuParticipants([]);
+      return;
+    }
+    const room = mx.getRoom(roomId);
+    if (!room) return;
+    const rtc = mx.matrixRTC.getRoomSession(room);
+    let disposed = false;
+    const entries = new Map<string, RemoteSfuEntry>();
+    const pending = new Set<string>();
+
+    const publishMerged = () => {
+      if (disposed) return;
+      const list: RemoteParticipant[] = [];
+      for (const e of entries.values()) {
+        list.push(...Array.from(e.room.remoteParticipants.values()));
+      }
+      setRemoteSfuParticipants(list);
+    };
+
+    const syncRemoteSfus = () => {
+      if (disposed) return;
+      const wanted = new Set(resolveRemoteServiceUrls(mx, roomId, ownServiceUrl));
+      // Tear down SFUs no longer needed
+      for (const [url, entry] of entries) {
+        if (!wanted.has(url)) {
+          entries.delete(url);
+          try { void entry.room.disconnect(); } catch { /* ignore */ }
+          try { entry.worker?.terminate(); } catch { /* ignore */ }
+        }
+      }
+      publishMerged();
+      // Connect newly observed remote SFUs
+      for (const serviceUrl of wanted) {
+        if (entries.has(serviceUrl) || pending.has(serviceUrl)) continue;
+        pending.add(serviceUrl);
+        (async () => {
+          let worker: Worker | null = null;
+          let lkRoom: Room | null = null;
+          try {
+            const tok = await fetchSfuToken(mx, serviceUrl, roomId);
+            if (disposed) return;
+            const opts: ConstructorParameters<typeof Room>[0] = { adaptiveStream: true, dynacast: true };
+            if (isEncrypted) {
+              worker = new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), { type: 'module' });
+              opts.e2ee = { keyProvider, worker };
+            }
+            lkRoom = new Room(opts);
+            if (isEncrypted) await lkRoom.setE2EEEnabled(true);
+            lkRoom.on(RoomEvent.ParticipantConnected, publishMerged);
+            lkRoom.on(RoomEvent.ParticipantDisconnected, publishMerged);
+            lkRoom.on(RoomEvent.TrackSubscribed, publishMerged);
+            lkRoom.on(RoomEvent.TrackUnsubscribed, publishMerged);
+            lkRoom.on(RoomEvent.TrackMuted, publishMerged);
+            lkRoom.on(RoomEvent.TrackUnmuted, publishMerged);
+            await lkRoom.connect(tok.url, tok.jwt);
+            if (disposed) {
+              try { void lkRoom.disconnect(); } catch { /* ignore */ }
+              try { worker?.terminate(); } catch { /* ignore */ }
+              return;
+            }
+            entries.set(serviceUrl, { serviceUrl, room: lkRoom, worker });
+            publishMerged();
+          } catch {
+            try { void lkRoom?.disconnect(); } catch { /* ignore */ }
+            try { worker?.terminate(); } catch { /* ignore */ }
+          } finally {
+            pending.delete(serviceUrl);
+          }
+        })();
+      }
+    };
+
+    syncRemoteSfus();
+    rtc.on(MatrixRTCSessionEvent.MembershipsChanged, syncRemoteSfus);
+    return () => {
+      disposed = true;
+      rtc.off(MatrixRTCSessionEvent.MembershipsChanged, syncRemoteSfus);
+      for (const entry of entries.values()) {
+        try { void entry.room.disconnect(); } catch { /* ignore */ }
+        try { entry.worker?.terminate(); } catch { /* ignore */ }
+      }
+      entries.clear();
+      setRemoteSfuParticipants([]);
+    };
+  }, [mx, roomId, creds, ownServiceUrl, isEncrypted, keyProvider]);
+
+  // Deduplicate participants by identity across our SFU + remote SFUs,
+  // preferring a participant entry that actually publishes tracks.
   const tiles = useMemo(() => {
-    const ps: Participant[] = [];
-    if (lk.localParticipant) ps.push(lk.localParticipant);
-    ps.push(...lk.remoteParticipants);
-    return ps;
-  }, [lk.localParticipant, lk.remoteParticipants]);
+    const byId = new Map<string, Participant>();
+    const rank = (p: Participant) => {
+      let score = 0;
+      for (const pub of p.trackPublications.values()) {
+        if (pub.track) score += 1;
+      }
+      return score;
+    };
+    const add = (p: Participant) => {
+      const key = p.identity || p.sid;
+      const existing = byId.get(key);
+      if (!existing || rank(p) > rank(existing)) byId.set(key, p);
+    };
+    if (lk.localParticipant) add(lk.localParticipant);
+    for (const p of lk.remoteParticipants) add(p);
+    for (const p of remoteSfuParticipants) {
+      if (lk.localParticipant && p.identity === lk.localParticipant.identity) continue;
+      add(p);
+    }
+    return [...byId.values()];
+  }, [lk.localParticipant, lk.remoteParticipants, remoteSfuParticipants]);
 
   const hangUp = () => { lk.disconnect(); onClose(); };
   const connecting = !!creds && lk.connectionState !== ConnectionState.Connected;
@@ -134,7 +277,7 @@ export function CallView({ matrix, roomId, roomName, onClose }: {
             </div>
           )}
           <div className="call-grid" data-count={Math.min(tiles.length, 9)}>
-            {tiles.map((p) => <CallTile key={p.sid || p.identity} participant={p} isLocal={p === lk.localParticipant} />)}
+            {tiles.map((p) => <CallTile key={p.identity || p.sid} participant={p} isLocal={p === lk.localParticipant} />)}
             {tiles.length === 0 && <div className="call-empty">{connecting ? 'Connecting…' : 'Waiting for media…'}</div>}
           </div>
         </>
@@ -162,25 +305,40 @@ function CallTile({ participant, isLocal }: { participant: Participant; isLocal:
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  // Prefer active screen share over camera (even when camera is muted/off).
+  const screenPub = participant.getTrackPublication(Track.Source.ScreenShare);
+  const camPub = participant.getTrackPublication(Track.Source.Camera);
+  const videoTrack = (screenPub?.track && !screenPub.isMuted)
+    ? screenPub.track
+    : (camPub?.track && !camPub.isMuted ? camPub.track : undefined);
+  const micTrack = isLocal ? undefined : participant.getTrackPublication(Track.Source.Microphone)?.track;
+
   useEffect(() => {
-    const camPub = participant.getTrackPublication(Track.Source.Camera)
-      ?? participant.getTrackPublication(Track.Source.ScreenShare);
     const v = videoRef.current;
-    if (camPub?.track && v) { camPub.track.attach(v); return () => { camPub.track?.detach(v); }; }
-  });
+    if (!videoTrack || !v) return;
+    videoTrack.attach(v);
+    return () => { videoTrack.detach(v); };
+  }, [videoTrack]);
 
   useEffect(() => {
-    if (isLocal) return; // never play our own audio
-    const micPub = participant.getTrackPublication(Track.Source.Microphone);
     const a = audioRef.current;
-    if (micPub?.track && a) { micPub.track.attach(a); return () => { micPub.track?.detach(a); }; }
-  });
+    if (isLocal || !micTrack || !a) return;
+    micTrack.attach(a);
+    return () => { micTrack.detach(a); };
+  }, [micTrack, isLocal]);
 
-  const camOn = participant.isCameraEnabled || participant.isScreenShareEnabled;
+  const videoOn = !!videoTrack;
+  const isScreen = !!(screenPub?.track && !screenPub.isMuted);
   return (
     <div className="call-tile">
-      <video ref={videoRef} autoPlay playsInline muted={isLocal} style={{ display: camOn ? 'block' : 'none' }} />
-      {!camOn && <div className="call-tile-avatar">{(participant.name || participant.identity || '?').slice(0, 1).toUpperCase()}</div>}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={isLocal}
+        style={{ display: videoOn ? 'block' : 'none', objectFit: isScreen ? 'contain' : 'cover' }}
+      />
+      {!videoOn && <div className="call-tile-avatar">{(participant.name || participant.identity || '?').slice(0, 1).toUpperCase()}</div>}
       {!isLocal && <audio ref={audioRef} autoPlay />}
       <div className="call-tile-name">
         {!participant.isMicrophoneEnabled && <span aria-hidden="true" className="material-symbols-outlined" style={{ fontSize: 14 }}>mic_off</span>}

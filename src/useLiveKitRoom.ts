@@ -42,11 +42,10 @@ export function useLiveKitRoom({
 }: UseLiveKitRoomOptions) {
   const [handle, setHandle] = useState<RoomHandle>(() => createRoomHandle(e2eeKeyProvider));
   const room = handle.room;
-  const prevHadE2EE = useRef(!!e2eeKeyProvider);
+  const prevKeyProviderRef = useRef<BaseKeyProvider | undefined>(e2eeKeyProvider);
   useEffect(() => {
-    const hasE2EE = !!e2eeKeyProvider;
-    if (hasE2EE !== prevHadE2EE.current) {
-      prevHadE2EE.current = hasE2EE;
+    if (e2eeKeyProvider !== prevKeyProviderRef.current) {
+      prevKeyProviderRef.current = e2eeKeyProvider;
       setHandle((prev) => {
         try { void prev.room.disconnect(); } catch { /* ignore */ }
         try { prev.worker?.terminate(); } catch { /* ignore */ }
@@ -142,6 +141,7 @@ export function useLiveKitRoom({
           try { await room.localParticipant.setMicrophoneEnabled(true); }
           catch (e) { if (!cancelled) setError(`Microphone error: ${e instanceof Error ? e.message : String(e)}`); }
         }
+        if (cancelled) return;
         if (initialVideo) {
           try { await room.localParticipant.setCameraEnabled(true); }
           catch (e) { if (!cancelled) setError(`Camera error: ${e instanceof Error ? e.message : String(e)}`); }

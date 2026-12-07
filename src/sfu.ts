@@ -109,7 +109,22 @@ export async function fetchSfuToken(
   return { jwt: data.jwt, url: safeLkUrl };
 }
 
-type RtcFocus = { type: string; livekit_service_url?: string; livekit_alias?: string };
+type RtcFocus = {
+  type: string;
+  livekit_service_url?: string;
+  livekit_alias?: string;
+};
+
+function normalizeServiceUrl(u?: string): string {
+  return typeof u === 'string' ? u.trim().replace(/\/+$/, '') : '';
+}
+
+function isLivekitFocus(f: RtcFocus | undefined): f is RtcFocus & { livekit_service_url: string } {
+  return !!f
+    && (f.type === 'livekit' || f.type === 'livekit_multi_sfu')
+    && typeof f.livekit_service_url === 'string'
+    && f.livekit_service_url.trim().length > 0;
+}
 
 // Discover the homeserver's livekit foci. We build the client from a base URL
 // (no autodiscovery), so getClientWellKnown() is usually empty — fetch the
@@ -128,27 +143,50 @@ export async function discoverOwnFoci(mx: MatrixClient): Promise<RtcFocus[]> {
   } catch { return []; }
 }
 
-// Service URL to fetch the token from: the oldest active member's focus (so we
-// join the SFU the call already lives on, even across federation), else our
-// homeserver's advertised focus, else the manual fallback URL from settings.
-export function resolveServiceUrl(mx: MatrixClient, roomId: string, ownFoci: RtcFocus[], fallback: string): string {
-  let serviceUrl = ownFoci.find((f) => f.type === 'livekit' && f.livekit_service_url)?.livekit_service_url ?? fallback;
+// Multi-SFU (Element Call v0.25+ & Wally): every member PUBLISHES on its own
+// homeserver's SFU (own .well-known rtc_foci, else manual fallback) and
+// subscribes to remote members' SFUs separately. Publishing on a foreign
+// oldest-member SFU fails across federation because foreign lk-jwt-services
+// issue subscribe-only tokens.
+export function resolveOwnServiceUrl(ownFoci: RtcFocus[], fallback: string): string {
+  const advertised = ownFoci.find(isLivekitFocus)?.livekit_service_url;
+  return normalizeServiceUrl(advertised ?? fallback);
+}
+
+// Extract distinct remote SFU service URLs advertised by other active call
+// members in the room (supporting both MSC3401 foci_preferred and MSC4143
+// rtc_transports). Capped to avoid unbounded connections.
+const MAX_REMOTE_SFUS = 5;
+export function resolveRemoteServiceUrls(mx: MatrixClient, roomId: string, ownServiceUrl: string): string[] {
   const room = mx.getRoom(roomId);
-  if (room) {
-    try {
-      let oldestTs = Infinity;
-      for (const m of MatrixRTCSession.callMembershipsForRoom(room)) {
-        const created = (m as unknown as { createdTs?: () => number }).createdTs?.() ?? Date.now();
-        const foci = (m as unknown as { getPreferredFoci?: () => RtcFocus[] }).getPreferredFoci?.() ?? [];
-        const lk = foci.find((f) => f.type === 'livekit' && f.livekit_service_url);
-        if (lk?.livekit_service_url && created < oldestTs) { oldestTs = created; serviceUrl = lk.livekit_service_url; }
+  if (!room) return [];
+  const ownNorm = normalizeServiceUrl(ownServiceUrl);
+  const selfUser = mx.getUserId();
+  const selfDevice = mx.getDeviceId();
+  const urls = new Set<string>();
+  try {
+    for (const m of MatrixRTCSession.callMembershipsForRoom(room)) {
+      const mAny = m as unknown as {
+        sender?: string;
+        deviceId?: string;
+        getPreferredFoci?: () => RtcFocus[];
+        getTransports?: () => RtcFocus[];
+      };
+      if (mAny.sender === selfUser && mAny.deviceId === selfDevice) continue;
+      const transports = mAny.getTransports?.() ?? [];
+      const preferred = mAny.getPreferredFoci?.() ?? [];
+      const lk = transports.find(isLivekitFocus) ?? preferred.find(isLivekitFocus);
+      const u = normalizeServiceUrl(lk?.livekit_service_url);
+      if (u && u !== ownNorm) {
+        urls.add(u);
+        if (urls.size >= MAX_REMOTE_SFUS) break;
       }
-    } catch { /* keep own/fallback */ }
-  }
-  return serviceUrl;
+    }
+  } catch { /* ignore malformed memberships */ }
+  return [...urls];
 }
 
 export function fociPreferredFor(roomId: string, ownFoci: RtcFocus[], fallback: string): RtcFocus[] {
-  const url = ownFoci.find((f) => f.type === 'livekit' && f.livekit_service_url)?.livekit_service_url ?? fallback;
+  const url = resolveOwnServiceUrl(ownFoci, fallback);
   return url ? [{ type: 'livekit', livekit_service_url: url, livekit_alias: roomId }] : [];
 }

@@ -6,7 +6,9 @@ import { BaseKeyProvider } from 'livekit-client';
 
 export class MatrixKeyProvider extends BaseKeyProvider {
   constructor() {
-    super({ sharedKey: false, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: 256 });
+    // ratchetWindowSize: 10 matches Element Call v0.28 and Wally so transient
+    // key-ratchet skips/packet drops don't break E2EE media decryption.
+    super({ sharedKey: false, ratchetWindowSize: 10, failureTolerance: -1, keyringSize: 256 });
   }
 
   // LiveKit's E2EE worker calls deriveKeys() (HKDF) on the key material, so we
