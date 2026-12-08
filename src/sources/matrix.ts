@@ -285,6 +285,23 @@ export interface SyncStatusInfo {
   } | null;
 }
 
+export function mergeIssueEdit(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+  theirs: Record<string, unknown>,
+): Record<string, unknown> {
+  // 3-way merge: start from live `theirs`, apply every key in `patch` that
+  // actually changed relative to `base` (preserving concurrent edits to
+  // unrelated fields).
+  const merged: Record<string, unknown> = { ...theirs };
+  for (const [k, v] of Object.entries(patch)) {
+    if (base[k] !== v || !(k in theirs)) {
+      merged[k] = v;
+    }
+  }
+  return merged;
+}
+
 export class MatrixSource implements Source {
   readonly kind = 'matrix' as const;
   readonly id: string;
@@ -327,7 +344,8 @@ export class MatrixSource implements Source {
   private reorderTimer?: ReturnType<typeof setTimeout>;
   // Set once we've wired the visibility/online listeners that poke the sliding
   // sync to resend the moment the tab is foregrounded (see start()).
-  private pokeWired = false;
+  private pokeHandler: (() => void) | null = null;
+  private inflateFailStreak = 0;
   // Belt-and-suspenders 2s sync-state poller (started in start()); cleared in
   // stop() so it doesn't leak + keep firing notify() across account switches.
   private syncStatePollTimer?: ReturnType<typeof setInterval>;
@@ -1190,12 +1208,13 @@ export class MatrixSource implements Source {
       // the instant we're visible / back online / refocused so new messages
       // drain immediately. Wired once; the closure reads this.slidingSync live,
       // so it always pokes the current instance.
-      if (this.slidingSync && !this.pokeWired) {
-        this.pokeWired = true;
+      if (this.slidingSync && !this.pokeHandler) {
         const poke = () => {
           if (document.visibilityState !== 'visible') return;
+          this.inflateFailStreak = 0;
           try { this.slidingSync?.resend(); } catch { /* ignore */ }
         };
+        this.pokeHandler = poke;
         document.addEventListener('visibilitychange', poke);
         window.addEventListener('online', poke);
         window.addEventListener('focus', poke);
@@ -1264,6 +1283,17 @@ export class MatrixSource implements Source {
     this.syncStatePollTimer = undefined;
     if (this.harvestTimer) clearTimeout(this.harvestTimer);
     this.harvestTimer = null;
+    if (this.decryptedNotifyTimer) clearTimeout(this.decryptedNotifyTimer);
+    this.decryptedNotifyTimer = null;
+    if (this.inflateTimer) clearTimeout(this.inflateTimer);
+    this.inflateTimer = null;
+    if (this.pokeHandler) {
+      document.removeEventListener('visibilitychange', this.pokeHandler);
+      window.removeEventListener('online', this.pokeHandler);
+      window.removeEventListener('focus', this.pokeHandler);
+      this.pokeHandler = null;
+    }
+    this.teardownVerification();
     this.search.destroy();
     this.client?.stopClient();
     this.started = false;
@@ -1324,12 +1354,24 @@ export class MatrixSource implements Source {
     const spaces = this.client.getRooms().filter((r) => isSpace(r));
     const spaceIds = new Set(spaces.map((s) => s.roomId));
     const parentOf = new Map<string, string>();
+    const wouldCycle = (childId: string, candidateParent: string): boolean => {
+      let cur: string | undefined = candidateParent;
+      const seen = new Set<string>([childId]);
+      while (cur) {
+        if (seen.has(cur)) return true;
+        seen.add(cur);
+        cur = parentOf.get(cur);
+      }
+      return false;
+    };
     for (const p of spaces) {
       for (const ev of p.currentState.getStateEvents('m.space.child')) {
         const childId = ev.getStateKey();
         const content = ev.getContent() as { via?: string[] };
-        if (!childId || !content.via || content.via.length === 0) continue;
-        if (spaceIds.has(childId)) parentOf.set(childId, p.roomId); // child is itself a space
+        if (!childId || childId === p.roomId || !content.via || content.via.length === 0) continue;
+        if (spaceIds.has(childId) && !wouldCycle(childId, p.roomId)) {
+          parentOf.set(childId, p.roomId); // child is itself a space
+        }
       }
     }
     return spaces.map((s) => ({ id: s.roomId, label: s.name || s.roomId, parentId: parentOf.get(s.roomId) ?? null }));
@@ -1931,13 +1973,21 @@ export class MatrixSource implements Source {
     await this.updateIssue(roomId, issueId, { [groupField.key]: doneVal });
   }
 
-  async updateIssue(roomId: string, issueId: string, patch: Record<string, unknown>): Promise<void> {
+  async updateIssue(
+    roomId: string,
+    issueId: string,
+    patch: Record<string, unknown>,
+    base?: Record<string, unknown>,
+  ): Promise<void> {
     if (!this.client) throw new Error('client not started');
     const room = this.client.getRoom(roomId);
     if (!room) throw new Error(`room not found: ${roomId}`);
     const ev = room.currentState.getStateEvents(ISSUE_EVENT, issueId);
     const current = (ev?.getContent() ?? {}) as Record<string, unknown>;
-    const next = { ...current, ...patch };
+    if (current._deleted === true && patch._deleted !== true) {
+      throw new Error('This issue was deleted by another user and can no longer be edited.');
+    }
+    const next = base ? mergeIssueEdit(base, patch, current) : { ...current, ...patch };
     await this.safeSend(roomId, () => this.client!.sendStateEvent(roomId, ISSUE_EVENT as never, next as never, issueId));
     this.notify();
   }
@@ -2182,12 +2232,19 @@ export class MatrixSource implements Source {
       }
     }));
 
-    if (anyOk) this.notify();
+    if (anyOk) {
+      this.inflateFailStreak = 0;
+      this.notify();
+    }
     const tail = moreWork
       || markerRooms.length > markerBatch.length
       || noiseRooms.length > noiseBatch.length;
     if (!anyOk) {
-      this.scheduleInflate(5000); // whole batch failed — back off, but keep retrying (flaky link)
+      this.inflateFailStreak += 1;
+      // Cap permanent retry loops on broken/forbidden rooms; resumes on next foreground/online.
+      if (this.inflateFailStreak <= 5) {
+        this.scheduleInflate(5000 * this.inflateFailStreak);
+      }
     } else if (tail) {
       this.scheduleInflate(); // tail remains — continue promptly
     }
@@ -2401,6 +2458,7 @@ export class MatrixSource implements Source {
 
   async setSavedViews(views: SavedView[]): Promise<void> {
     if (!this.client) throw new Error('client not started');
+    await this.ensureConfigSeeded();
     await this.commitAccountData(VIEWS_EVENT_TYPE, { views });
   }
 
@@ -2468,6 +2526,7 @@ export class MatrixSource implements Source {
 
   async setWeights(w: PriorityWeights): Promise<void> {
     if (!this.client) throw new Error('client not started');
+    await this.ensureConfigSeeded();
     await this.commitAccountData(WEIGHTS_EVENT_TYPE, w as unknown as Record<string, unknown>);
   }
 
@@ -2519,22 +2578,25 @@ export class MatrixSource implements Source {
   // and non-room items (jmap mail) have no room tag, so they fall back to our
   // own triage.pinned set.
   async setPinned(itemId: string, pinned: boolean): Promise<void> {
-    // A plain Matrix room item (matrix:<roomId>, no :issue: suffix) maps to the
-    // m.favourite room tag. Issues and jmap items have no room tag → triage.
-    // Room ids may or may not contain a colon (v12 dropped the :server part),
-    // so strip the prefix rather than matching a colon-less localpart — the old
-    // /^matrix:([^:]+)$/ failed for every colon-containing (pre-v12) room, so
-    // those pins silently fell back to triage instead of the shared favourite.
     const roomId = itemId.startsWith('matrix:') ? itemId.slice('matrix:'.length) : null;
     if (roomId && !roomId.includes(':issue:') && this.client) {
+      let tagOk = false;
       try {
         if (pinned) await this.client.setRoomTag(roomId, 'm.favourite', { order: 0.5 });
         else await this.client.deleteRoomTag(roomId, 'm.favourite');
-        this.notify();
-        return;
+        tagOk = true;
       } catch (e) {
         // eslint-disable-next-line no-console
         console.warn('[wukkiemail] setRoomTag favourite failed, falling back to triage', e);
+      }
+      if (tagOk) {
+        // When unpinning, ALSO clear any legacy fallback entry in triage.pinned
+        // so a room pinned during an earlier fallback never stays stuck pinned forever.
+        if (!pinned && this.getTriageState().pinned.includes(itemId)) {
+          await this.mutateTriage((s) => ({ ...s, pinned: s.pinned.filter((x) => x !== itemId) }));
+        }
+        this.notify();
+        return;
       }
     }
     await this.mutateTriage((s) => {
@@ -2544,11 +2606,11 @@ export class MatrixSource implements Source {
     });
   }
 
-  // Is a room currently pinned (m.favourite tag)? Used by the profile page's
-  // Pin toggle. Mirrors the isFavourite check in the item builder.
+  // Is a room currently pinned (m.favourite tag or triage fallback)?
   isRoomPinned(roomId: string): boolean {
     const room = this.client?.getRoom(roomId);
-    return !!(room?.tags && room.tags['m.favourite']);
+    return !!(room?.tags && room.tags['m.favourite'])
+      || this.getTriageState().pinned.includes(`matrix:${roomId}`);
   }
 
   async setSnoozed(itemId: string, untilMs: number | null): Promise<void> {
@@ -2765,6 +2827,8 @@ export class MatrixSource implements Source {
     this.setVerifyState({
       phase: 'requested',
       incoming,
+      accepted: false,
+      confirmed: false,
       otherDeviceId: req.otherDeviceId,
       emoji: undefined,
       error: undefined,
@@ -3068,26 +3132,34 @@ export class MatrixSource implements Source {
   // Triggered from a Room.timeline listener — keeps us out of any push
   // gateway setup. The notification's click focuses our tab; that's it
   // for now.
+  private isDirectRoom(roomId: string): boolean {
+    if (!this.client) return false;
+    const dmContent = (this.client.getAccountData('m.direct' as never)?.getContent() ?? {}) as Record<string, string[]>;
+    for (const ids of Object.values(dmContent)) {
+      if (Array.isArray(ids) && ids.includes(roomId)) return true;
+    }
+    return false;
+  }
+
   private startNotificationListener(): void {
     if (!this.client) return;
-    if (typeof Notification === 'undefined') return;
     const selfId = this.client.getUserId() ?? '';
     const startedAt = Date.now();
-    const onEvent = (event: MatrixEvent, room?: Room) => {
+    const notifiedIds = new Set<string>();
+    const handleMessageEvent = (event: MatrixEvent, room?: Room) => {
       try {
         if (!room) return;
         if (event.getType() !== 'm.room.message') return;
-        // Index every incoming message (incl. our own) for full-text search.
+        // Index every incoming message (incl. our own & freshly-decrypted E2EE) for search.
         const doc = this.eventToDoc(event, room.roomId, room.name || room.roomId);
         if (doc) void this.search.addMessages([doc]);
+        if (typeof Notification === 'undefined') return;
         if (event.getSender() === selfId) return;
-        // Skip backfill — only notify for events that arrived after we
-        // hooked the listener.
+        // Skip backfill — only notify for events that arrived after we hooked the listener.
         if (event.getTs() < startedAt) return;
-        // Only highlight events: a mention, or any message in a DM. Judge THIS
-        // event's m.mentions, not the room's server highlight_count — a stale
-        // room count notified for non-mentions and missed real ones.
-        const isDm = !!this.buildBundleIndex().get(room.roomId)?.includes('dm');
+        const eid = event.getId();
+        if (eid && notifiedIds.has(eid)) return;
+        const isDm = this.isDirectRoom(room.roomId);
         const mentions = (event.getContent() as {
           'm.mentions'?: { user_ids?: string[]; room?: boolean };
         })['m.mentions'];
@@ -3095,16 +3167,22 @@ export class MatrixSource implements Source {
           && (mentions.room === true
             || (Array.isArray(mentions.user_ids) && !!selfId && mentions.user_ids.includes(selfId)));
         if (!isDm && !highlight) return;
-        // Don't double-fire when the tab is focused.
         if (document.visibilityState === 'visible') return;
         if (Notification.permission !== 'granted') return;
+        if (eid) {
+          notifiedIds.add(eid);
+          if (notifiedIds.size > 500) {
+            const first = notifiedIds.values().next().value;
+            if (first) notifiedIds.delete(first);
+          }
+        }
         const senderMember = room.getMember(event.getSender() ?? '');
         const from = senderMember?.name ?? event.getSender() ?? '?';
         const body = (event.getContent() as { body?: string }).body ?? '';
         const n = new Notification(`${from} · ${room.name || 'Matrix'}`, {
           body: body.slice(0, 140),
           icon: '/icons/android-192.png',
-          tag: room.roomId, // collapse multiple notifs from the same room
+          tag: room.roomId,
         });
         n.onclick = () => { window.focus(); n.close(); };
       } catch (e) {
@@ -3112,7 +3190,15 @@ export class MatrixSource implements Source {
         console.warn('[wukkiemail] notif handler threw', e);
       }
     };
-    this.client.on('Room.timeline' as never, onEvent as never);
+    this.client.on('Room.timeline' as never, handleMessageEvent as never);
+    // Encrypted messages arrive on Room.timeline as m.room.encrypted and only
+    // become m.room.message when Event.decrypted fires — handle that path too!
+    this.client.on(MatrixEventEvent.Decrypted as never, ((event: MatrixEvent) => {
+      const rid = event.getRoomId?.();
+      if (!rid || !this.client) return;
+      const room = this.client.getRoom(rid) ?? undefined;
+      handleMessageEvent(event, room);
+    }) as never);
   }
 
   // Public: request browser notification permission, called from a user
@@ -3569,16 +3655,52 @@ export class MatrixSource implements Source {
 
   // Newest event in a thread (the root if it has no replies yet) — the target
   // for a falling-back in_reply_to on the next thread message.
+  // Uses getOriginalContent() because edited messages strip m.relates_to from getContent().
   private latestThreadEventId(roomId: string, rootId: string): string {
     const room = this.client?.getRoom(roomId);
     if (!room) return rootId;
     let latestId = rootId; let latestTs = -1;
     for (const ev of room.getLiveTimeline().getEvents()) {
-      const r = (ev.getContent() as { 'm.relates_to'?: { rel_type?: string; event_id?: string } })['m.relates_to'];
+      const r = (ev.getOriginalContent() as { 'm.relates_to'?: { rel_type?: string; event_id?: string } })['m.relates_to'];
       if (r?.rel_type !== 'm.thread' || r.event_id !== rootId) continue;
       if (ev.getTs() >= latestTs) { latestTs = ev.getTs(); latestId = ev.getId() ?? latestId; }
     }
     return latestId;
+  }
+
+  // Hydrate a cold/deep-linked thread when its root or replies aren't in the
+  // lean sliding-sync live window yet (fetches root + m.thread relations).
+  async hydrateThread(roomId: string, threadRootId: string): Promise<void> {
+    if (!this.client) return;
+    const room = this.client.getRoom(roomId);
+    if (!room) return;
+    try {
+      let changed = false;
+      if (!room.findEventById?.(threadRootId)) {
+        const rawRoot = await this.client.fetchRoomEvent(roomId, threadRootId);
+        if (rawRoot) {
+          const ev = new MatrixEvent(rawRoot);
+          const crypto = this.client.getCrypto?.();
+          if (ev.isEncrypted() && crypto) {
+            await ev.attemptDecryption(crypto as Parameters<MatrixEvent['attemptDecryption']>[0]).catch(() => undefined);
+          }
+          room.addLiveEvents([ev], { addToState: false });
+          changed = true;
+        }
+      }
+      const rel = await this.client.relations(roomId, threadRootId, 'm.thread', null, { limit: 100 });
+      const fetched: MatrixEvent[] = [];
+      for (const ev of rel.events ?? []) {
+        const eid = ev.getId();
+        if (eid && room.findEventById?.(eid)) continue;
+        fetched.push(ev);
+      }
+      if (fetched.length > 0) {
+        room.addLiveEvents(fetched, { addToState: false });
+        changed = true;
+      }
+      if (changed) this.notify();
+    } catch { /* non-fatal — fall back to whatever is in the timeline */ }
   }
 
   // Mark a room read at its newest message. The SDK fires off a /receipt
@@ -3735,7 +3857,7 @@ export class MatrixSource implements Source {
     // the (decrypted) content so getContent() sees it in E2EE rooms too.
     const threadIdx = new Map<string, { count: number; latestTs: number; latestEventId: string }>();
     for (const ev of all) {
-      const c = ev.getContent() as { 'm.relates_to'?: { rel_type?: string; event_id?: string } };
+      const c = ev.getOriginalContent() as { 'm.relates_to'?: { rel_type?: string; event_id?: string } };
       const r = c['m.relates_to'];
       if (r?.rel_type !== 'm.thread' || !r.event_id) continue;
       if (ev.isRedacted?.()) continue;
@@ -4029,6 +4151,9 @@ export class MatrixSource implements Source {
                 const evId = e.getId();
                 if (evId) this.selfReactionIds.set(reactionKey(msg.id, key), evId);
               }
+            }
+            if (!senders.has(selfId)) {
+              this.selfReactionIds.delete(reactionKey(msg.id, key));
             }
             return {
               key,
@@ -4399,10 +4524,18 @@ export function readTombstone(room: Room): { body?: string; replacementRoomId: s
 }
 
 function roomToItem(room: Room, selfId: string, extraBundles: string[] = [], client?: MatrixClient, weights: PriorityWeights = DEFAULT_WEIGHTS): InboxItem | null {
-  const memberIds = room.getJoinedMembers().map((m) => m.userId);
-  const flavor = flavorForRoomMembers(memberIds.filter((id) => id !== selfId));
-
   const live = room.getLiveTimeline().getEvents();
+  // Under lean sliding sync getJoinedMembers() may only have a sparse lazy subset.
+  // Include all known room members + timeline senders so bridge flavor stays stable.
+  const memberIdSet = new Set<string>();
+  for (const m of room.getMembers()) {
+    if (m.userId !== selfId) memberIdSet.add(m.userId);
+  }
+  for (const ev of live) {
+    const s = ev.getSender();
+    if (s && s !== selfId) memberIdSet.add(s);
+  }
+  const flavor = flavorForRoomMembers([...memberIdSet]);
   // Event-type hiding is a display/counter filter, not a visibility one: a
   // hidden category (e.g. a "joined" membership event) must not define the row.
   // Pick the latest event whose category the user has NOT hidden for the
@@ -4534,7 +4667,15 @@ function roomToItem(room: Room, selfId: string, extraBundles: string[] = [], cli
       const rPriv = room.getReadReceiptForUserId(selfId, true, ReceiptType.ReadPrivate);
       const atHead = rRead?.eventId === lastId || rPriv?.eventId === lastId;
       if (!atHead) {
-        const receiptTs = Math.max(rRead?.data?.ts ?? 0, rPriv?.data?.ts ?? 0);
+        // Prefer the server origin_server_ts of the receipted event (same clock
+        // domain as ev.getTs()) over rRead.data.ts (client clock, vulnerable to
+        // positive clock skew hiding brand-new unread messages).
+        const readEvTs = rRead?.eventId ? room.findEventById?.(rRead.eventId)?.getTs() : undefined;
+        const privEvTs = rPriv?.eventId ? room.findEventById?.(rPriv.eventId)?.getTs() : undefined;
+        const serverReceiptTs = Math.max(readEvTs ?? 0, privEvTs ?? 0);
+        const receiptTs = serverReceiptTs > 0
+          ? serverReceiptTs
+          : Math.min(Math.max(rRead?.data?.ts ?? 0, rPriv?.data?.ts ?? 0), Date.now());
         for (let i = live.length - 1; i >= 0; i -= 1) {
           const ev = live[i];
           if (receiptTs > 0 && ev.getTs() <= receiptTs) continue; // at/older than marker → read

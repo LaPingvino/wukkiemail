@@ -15,9 +15,13 @@ export function VerificationSheet({ matrix }: { matrix: MatrixSource }) {
   if (state.phase === 'idle') return null;
 
   const close = () => {
-    // Once "They match" is pressed the verification is completing — closing must
-    // NOT cancel it (and must never send a mismatch). Just leave it to finish.
-    if (state.confirmed) return;
+    // Once "They match" is pressed, never cancel/mismatch the in-flight flow —
+    // just dismiss the sheet locally so the user is never trapped if the other
+    // device went offline.
+    if (state.confirmed) {
+      matrix.resetVerification();
+      return;
+    }
     if (state.phase === 'sas' || state.phase === 'requested') matrix.cancelVerification();
     else matrix.resetVerification();
   };

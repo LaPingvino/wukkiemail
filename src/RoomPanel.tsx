@@ -292,6 +292,8 @@ export function RoomPanel({
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [stickerOpen, setStickerOpen] = useState(false);
   const [customEmojis, setCustomEmojis] = useState<CustomEmoji[]>(() => matrix.getCustomEmojis(roomId));
+  const customEmojisRef = useRef<CustomEmoji[]>(customEmojis);
+  customEmojisRef.current = customEmojis;
   const [stickers, setStickers] = useState<CustomEmoji[]>(() => matrix.getStickers(roomId));
   const usedCustomEmojis = useRef<Map<string, string>>(new Map()); // shortcode -> mxc
   const emojiListRef = useRef<EmojiEntry[]>([]);
@@ -362,7 +364,7 @@ export function RoomPanel({
   type EmojiMatch = { kind: 'unicode'; char: string; label: string } | { kind: 'custom'; shortcode: string; mxc: string };
   const computeEmojiMatches = (query: string): EmojiMatch[] => {
     const ql = query.toLowerCase();
-    const custom: EmojiMatch[] = customEmojis
+    const custom: EmojiMatch[] = customEmojisRef.current
       .filter((c) => c.shortcode.toLowerCase().includes(ql))
       .slice(0, 4)
       .map((c) => ({ kind: 'custom', shortcode: c.shortcode, mxc: c.mxc }));
@@ -399,6 +401,7 @@ export function RoomPanel({
     // full timeline loads (no-op on classic sync). Failed sends remain visible
     // inline with explicit Retry / Discard controls instead of being silently dropped.
     matrix.subscribeRoom(roomId);
+    if (threadRootId) void matrix.hydrateThread(roomId, threadRootId);
     void matrix.markRoomRead(roomId);
   }, [matrix, roomId, threadRootId]);
 
@@ -778,14 +781,15 @@ export function RoomPanel({
         />
       )}
       <div
-        className={`issue-body ${dragOver ? 'drag-over' : ''}`}
+        className={`issue-body ${dragOver && !tombstone ? 'drag-over' : ''}`}
         ref={bodyRef}
-        onDragEnter={(e) => { e.preventDefault(); setDragOver(true); }}
-        onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+        onDragEnter={(e) => { if (tombstone) return; e.preventDefault(); setDragOver(true); }}
+        onDragOver={(e) => { if (tombstone) return; e.preventDefault(); setDragOver(true); }}
         onDragLeave={(e) => { if (e.currentTarget === e.target) setDragOver(false); }}
         onDrop={(e) => {
           e.preventDefault();
           setDragOver(false);
+          if (tombstone) return;
           const f = e.dataTransfer.files?.[0];
           if (f) void onFileSelected(f);
         }}
@@ -1298,7 +1302,7 @@ export function RoomPanel({
                 // Use mousedown so it fires before the field's blur.
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  const field = document.querySelector('.composer md-outlined-text-field') as (HTMLElement & { value: string }) | null;
+                  const field = composerFieldRef.current;
                   if (field) acceptMention(m, field);
                 }}
               >
@@ -1322,7 +1326,7 @@ export function RoomPanel({
                 className={`mention-item ${i === emojiAc.index ? 'active' : ''}`}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  const field = document.querySelector('.composer md-outlined-text-field') as (HTMLElement & { value: string }) | null;
+                  const field = composerFieldRef.current;
                   insertEmoji(m.kind === 'unicode' ? { char: m.char } : { custom: { shortcode: m.shortcode, mxc: m.mxc } }, field, true);
                 }}
               >
@@ -1342,7 +1346,7 @@ export function RoomPanel({
             mxcToHttp={(mxc) => matrix.mxcToHttp(mxc, 32, 32)}
             onClose={() => setEmojiOpen(false)}
             onPick={(pick) => {
-              const field = document.querySelector('.composer md-outlined-text-field') as (HTMLElement & { value: string }) | null;
+              const field = composerFieldRef.current;
               insertEmoji(pick, field, false);
             }}
           />

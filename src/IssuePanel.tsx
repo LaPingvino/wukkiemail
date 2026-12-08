@@ -63,7 +63,7 @@ export function IssuePanel({
 
   const save = async (key: string, value: unknown) => {
     setActionError(null);
-    try { await matrix.updateIssue(roomId, issueId, { [key]: value }); }
+    try { await matrix.updateIssue(roomId, issueId, { [key]: value }, content); }
     catch (e) {
       console.warn('[wukkiemail] updateIssue failed', e);
       setActionError(`Couldn’t update ${key}: ${e instanceof Error ? e.message : String(e)}`);
@@ -356,10 +356,18 @@ function isMultiline(field: SchemaField): boolean {
 function valueToString(value: unknown, type: string): string {
   if (value === undefined || value === null) return '';
   if (type === 'date' && typeof value === 'string') {
-    // Reformat for the date input's YYYY-MM-DD format if possible.
-    const d = new Date(value);
-    if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
-    return value;
+    const trimmed = value.trim();
+    // Already YYYY-MM-DD: return directly so UTC conversion never shifts the day
+    // backward in negative-offset timezones.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const d = new Date(trimmed);
+    if (!isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+    return trimmed;
   }
   return String(value);
 }

@@ -33,11 +33,11 @@ export interface Filter {
 
 export const EMPTY_FILTER: Filter = { text: [], is: [], flavor: [], from: [], status: [], assigned: [], inBundle: [], raw: '' };
 
-// Split on whitespace but keep "double quoted" phrases together (so
-// status:"in progress" and "exact phrase" work).
+// Split on whitespace while keeping "double quoted" phrases AND key:"quoted value"
+// predicates together (so status:"in progress", from:"Alice Smith", and "exact phrase" work).
 function tokenize(s: string): string[] {
   const out: string[] = [];
-  const re = /[^\s"]+|"([^"]*)"/g;
+  const re = /[a-z]+:"[^"]*"|[^\s"]+|"([^"]*)"/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(s)) !== null) out.push(m[1] !== undefined ? m[1] : m[0]);
   return out;
@@ -131,8 +131,12 @@ export function matchItem(f: Filter, it: InboxItem, ctx: FilterContext = {}): bo
       who === 'me' ? referencesSelf(it.userValues, ctx.selfMxid) : referencesUser(it.userValues, who));
     if (!ok) return false;
   }
-  // in: bundle — any
-  if (f.inBundle.length && !f.inBundle.some((b) => it.bundles.includes(b))) return false;
+  // in: bundle — any (case-insensitive because parseQuery lowercases predicates
+  // while Matrix space IDs / JMAP mailbox IDs preserve mixed case)
+  if (
+    f.inBundle.length
+    && !f.inBundle.some((b) => it.bundles.some((ib) => ib.toLowerCase() === b))
+  ) return false;
   // from: — any substring on sender name/address
   if (f.from.length) {
     const hay = `${it.from} ${it.fromAddress ?? ''}`.toLowerCase();

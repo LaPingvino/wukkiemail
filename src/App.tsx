@@ -1046,25 +1046,27 @@ function Inbox({
   // live in the URL hash (see hash routing below) so a refresh restores them
   // and browser back/forward navigate them. This cascade is for sheets only.
   const anyModalOpen = !!actionSheetFor || !!bundleActionFor || newTaskOpen || newDmOpen || newGroupOpen || newCallOpen || settingsOpen || doneValuesOpen || encryptionOpen || devicesOpen || addAccountOpen || jmapLoginOpen || !!bundleSheet || composeOpen;
+  const closeTopModalRef = useRef<() => void>(() => {});
+  closeTopModalRef.current = () => {
+    if (actionSheetFor) setActionSheetFor(null);
+    else if (bundleActionFor) setBundleActionFor(null);
+    else if (newTaskOpen) setNewTaskOpen(false);
+    else if (newDmOpen) setNewDmOpen(false);
+    else if (newGroupOpen) setNewGroupOpen(false);
+    else if (newCallOpen) setNewCallOpen(false);
+    else if (settingsOpen) setSettingsOpen(false);
+    else if (doneValuesOpen) setDoneValuesOpen(false);
+    else if (encryptionOpen) setEncryptionOpen(false);
+    else if (devicesOpen) setDevicesOpen(false);
+    else if (addAccountOpen) setAddAccountOpen(false);
+    else if (jmapLoginOpen) setJmapLoginOpen(false);
+    else if (bundleSheet) setBundleSheet(null);
+    else if (composeOpen) setComposeOpen(false);
+  };
   useEffect(() => {
     if (anyModalOpen) {
       history.pushState({ wukkieModal: true }, '');
-      const onPop = () => {
-        if (actionSheetFor) setActionSheetFor(null);
-        else if (bundleActionFor) setBundleActionFor(null);
-        else if (newTaskOpen) setNewTaskOpen(false);
-        else if (newDmOpen) setNewDmOpen(false);
-        else if (newGroupOpen) setNewGroupOpen(false);
-        else if (newCallOpen) setNewCallOpen(false);
-        else if (settingsOpen) setSettingsOpen(false);
-        else if (doneValuesOpen) setDoneValuesOpen(false);
-        else if (encryptionOpen) setEncryptionOpen(false);
-        else if (devicesOpen) setDevicesOpen(false);
-        else if (addAccountOpen) setAddAccountOpen(false);
-        else if (jmapLoginOpen) setJmapLoginOpen(false);
-        else if (bundleSheet) setBundleSheet(null);
-        else if (composeOpen) setComposeOpen(false);
-      };
+      const onPop = () => { closeTopModalRef.current(); };
       window.addEventListener('popstate', onPop);
       return () => {
         window.removeEventListener('popstate', onPop);
@@ -1074,9 +1076,6 @@ function Inbox({
       };
     }
     return;
-    // We deliberately depend only on the boolean — re-running on every
-    // state change of the individual modals would push extra entries.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [anyModalOpen]);
 
   // Back-button parity for the profile / room-settings panels. They open ON TOP
@@ -1625,9 +1624,14 @@ function Inbox({
     const allSpaceIds = new Set(spaceTree.map((s) => s.id));
     const isHidden = (id: string) => hiddenSet.has(`space:${id}`);
     const effectiveParent = (id: string): string | null => {
+      const visited = new Set<string>([id]);
       let p = parentMap.get(id) ?? null;
-      while (p && (!allSpaceIds.has(p) || isHidden(p))) p = parentMap.get(p) ?? null;
-      return p;
+      while (p && (!allSpaceIds.has(p) || isHidden(p))) {
+        if (visited.has(p)) return null;
+        visited.add(p);
+        p = parentMap.get(p) ?? null;
+      }
+      return p && !visited.has(p) ? p : null;
     };
     const childrenOf = new Map<string, string[]>();
     const roots: string[] = [];
@@ -1637,11 +1641,16 @@ function Inbox({
       if (ep) { const arr = childrenOf.get(ep) ?? []; arr.push(s.id); childrenOf.set(ep, arr); }
       else { roots.push(s.id); }
     }
-    const buildSpace = (id: string): BundleNode => {
+    const buildSpace = (id: string, ancestors = new Set<string>()): BundleNode => {
+      const nextAncestors = new Set(ancestors);
+      nextAncestors.add(id);
       const directAll = sortItems(readF(`space:${id}`, groups.get(`space:${id}`) ?? []));
       groups.delete(`space:${id}`);
       const { active: direct, quietChild } = foldQuietWithin(`space:${id}`, directAll);
-      const spaceChildren = (childrenOf.get(id) ?? []).map(buildSpace).filter((n) => n.count > 0);
+      const spaceChildren = (childrenOf.get(id) ?? [])
+        .filter((cid) => !nextAncestors.has(cid))
+        .map((cid) => buildSpace(cid, nextAncestors))
+        .filter((n) => n.count > 0);
       spaceChildren.sort((a, b) => (b.unread - a.unread) || (b.count - a.count) || a.label.localeCompare(b.label));
       // Child spaces first, then this space's own quiet fold at the bottom.
       const children = quietChild ? [...spaceChildren, quietChild] : spaceChildren;
@@ -1649,7 +1658,7 @@ function Inbox({
       const count = direct.length + children.reduce((s, c) => s + c.count, 0);
       return { key: `space:${id}`, label: labelOf.get(id) ?? id, flavor: 'matrix', items: direct, unread, count, children };
     };
-    const spaceNodes = roots.map(buildSpace).filter((n) => n.count > 0);
+    const spaceNodes = roots.map((id) => buildSpace(id)).filter((n) => n.count > 0);
 
     // Synthetic Pinned (top) and Snoozed (bottom) bundles.
     const pinnedItems = sortItems(readF('pinned', groups.get('pinned') ?? []));
