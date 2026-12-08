@@ -22,7 +22,10 @@ import {
 } from 'matrix-js-sdk/lib/crypto-api/verification.js';
 import { buildClient, loadCreds, isClassicSync, type MatrixCreds } from '../auth/matrix';
 import { storePrivateKey } from '../auth/secretStorageKeys';
+import { mergeIssueEdit } from '../issueMerge';
 import { flavorForRoomMembers } from './bridges';
+
+export { mergeIssueEdit };
 import { SearchIndex, type MessageDoc, type MessageHit } from '../search';
 import { decryptAttachment, encryptAttachment, type EncryptedFile } from '../media';
 import type { BundleSpec, InboxItem, Source } from './types';
@@ -285,22 +288,7 @@ export interface SyncStatusInfo {
   } | null;
 }
 
-export function mergeIssueEdit(
-  base: Record<string, unknown>,
-  patch: Record<string, unknown>,
-  theirs: Record<string, unknown>,
-): Record<string, unknown> {
-  // 3-way merge: start from live `theirs`, apply every key in `patch` that
-  // actually changed relative to `base` (preserving concurrent edits to
-  // unrelated fields).
-  const merged: Record<string, unknown> = { ...theirs };
-  for (const [k, v] of Object.entries(patch)) {
-    if (base[k] !== v || !(k in theirs)) {
-      merged[k] = v;
-    }
-  }
-  return merged;
-}
+
 
 export class MatrixSource implements Source {
   readonly kind = 'matrix' as const;

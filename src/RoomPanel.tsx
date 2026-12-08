@@ -1708,7 +1708,7 @@ function ThreadsDrawer({ messages, onClose, onOpen }: {
     .sort((a, b) => (b.threadSummary!.latestTs - a.threadSummary!.latestTs));
   return (
     <div className="sheet-scrim" onClick={onClose}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()}>
+      <div className="sheet" role="dialog" aria-modal="true" aria-label="Threads" onClick={(e) => e.stopPropagation()}>
         <header className="sheet-head">
           <button type="button" className="hamburger" aria-label="Close" onClick={onClose}>
             <span aria-hidden="true" className="material-symbols-outlined">close</span>

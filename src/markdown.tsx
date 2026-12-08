@@ -11,6 +11,9 @@
 
 import React from 'react';
 import DOMPurify from 'dompurify';
+import { URL_RE, INLINE_RE, markdownToHtml } from './markdownHtml';
+
+export { markdownToHtml };
 
 // Sanitize Matrix formatted_body HTML. We allow the inline subset most
 // clients send (bold/italic/code/links/lists/blockquotes/headings/pre);
@@ -60,10 +63,14 @@ export function renderFormattedHtml(
     const href = a.getAttribute('href') ?? '';
     if (/matrix\.to\/#\/[@!#]/.test(href)) a.classList.add('mention-pill');
   });
-  // Spoilers: hide the content until clicked. The marker survived sanitise via
-  // ALLOWED_ATTR; the click-to-reveal is wired on the wrapper span below.
+  // Spoilers: hide the content until clicked or activated via keyboard. The marker
+  // survived sanitise via ALLOWED_ATTR; click/keyboard reveal is wired on the wrapper below.
   tpl.content.querySelectorAll('[data-mx-spoiler]').forEach((el) => {
     el.classList.add('spoiler');
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-label', 'Reveal spoiler');
+    el.setAttribute('aria-expanded', 'false');
   });
   // Every surviving <img> is now a resolved custom emoji (remote images were
   // dropped pre-sanitise) — style it inline and lazy-load. The class is added
@@ -72,63 +79,27 @@ export function renderFormattedHtml(
     img.classList.add('inline-emoji');
     img.setAttribute('loading', 'lazy');
   });
+  const revealSpoiler = (target: EventTarget | null, e: React.SyntheticEvent) => {
+    const sp = (target as HTMLElement | null)?.closest?.('.spoiler');
+    if (sp && !sp.classList.contains('revealed')) {
+      e.preventDefault();
+      sp.classList.add('revealed');
+      sp.setAttribute('aria-expanded', 'true');
+    }
+  };
   return (
     <span
       className="formatted-body"
-      onClick={(e) => {
-        // Click-to-reveal spoilers (content is raw HTML, so no per-node handler).
-        const sp = (e.target as HTMLElement).closest?.('.spoiler');
-        if (sp && !sp.classList.contains('revealed')) { e.preventDefault(); sp.classList.add('revealed'); }
+      onClick={(e) => revealSpoiler(e.target, e)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') revealSpoiler(e.target, e);
       }}
       dangerouslySetInnerHTML={{ __html: tpl.innerHTML }}
     />
   );
 }
 
-const URL_RE = /\b(https?:\/\/[^\s)]+[^\s.,;:!?)\]'"])/g;
-const INLINE_RE = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
-
-// Cheap markdown → HTML for outgoing messages. Matches the inline-only
-// subset we render on the way in (bold/italic/code/links); paragraphs
-// become <br/>-separated text. Returns null if nothing markdown-looking
-// is present, so callers can skip formatted_body when it'd be redundant.
-export function markdownToHtml(text: string): string | null {
-  const hasInline = /\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`/.test(text);
-  const hasUrl = URL_RE.test(text);
-  if (!hasInline && !hasUrl) return null;
-  URL_RE.lastIndex = 0; // matchAll resets but the test() above moved it
-  const esc = (s: string) => s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-  let out = '';
-  let lastUrlEnd = 0;
-  for (const m of text.matchAll(URL_RE)) {
-    if (m.index === undefined) continue;
-    if (m.index > lastUrlEnd) out += inlineMarksToHtml(text.slice(lastUrlEnd, m.index), esc);
-    out += `<a href="${esc(m[1])}">${esc(m[1])}</a>`;
-    lastUrlEnd = m.index + m[0].length;
-  }
-  if (lastUrlEnd < text.length) out += inlineMarksToHtml(text.slice(lastUrlEnd), esc);
-  return out.replace(/\n/g, '<br/>');
-}
-
-function inlineMarksToHtml(text: string, esc: (s: string) => string): string {
-  let out = '';
-  let last = 0;
-  for (const m of text.matchAll(INLINE_RE)) {
-    if (m.index === undefined) continue;
-    if (m.index > last) out += esc(text.slice(last, m.index));
-    const tok = m[1];
-    if (tok.startsWith('**')) out += `<strong>${esc(tok.slice(2, -2))}</strong>`;
-    else if (tok.startsWith('*')) out += `<em>${esc(tok.slice(1, -1))}</em>`;
-    else out += `<code>${esc(tok.slice(1, -1))}</code>`;
-    last = m.index + tok.length;
-  }
-  if (last < text.length) out += esc(text.slice(last));
-  return out;
-}
+// (markdownToHtml, URL_RE, INLINE_RE are imported from ./markdownHtml)
 
 export function renderInline(text: string): React.ReactNode {
   const parts: React.ReactNode[] = [];

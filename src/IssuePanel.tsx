@@ -213,17 +213,18 @@ function EditableFieldRow({
     return (
       <div className="field-row">
         <dt>{field.label}</dt>
-        <dd
-          className="editable"
-          style={isMultiline(field) ? { whiteSpace: 'pre-wrap' } : undefined}
-          title="Click to edit"
-          onClick={() => { setDraft(valueToString(value, field.type)); setEditing(true); }}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => { if (e.key === 'Enter') { setDraft(valueToString(value, field.type)); setEditing(true); } }}
-        >
-          <span className="editable-value">{display}</span>
-          <span aria-hidden="true" className="material-symbols-outlined edit-affordance">edit</span>
+        <dd>
+          <button
+            type="button"
+            className="editable"
+            style={isMultiline(field) ? { whiteSpace: 'pre-wrap' } : undefined}
+            title="Click to edit"
+            aria-label={`Edit ${field.label}`}
+            onClick={() => { setDraft(valueToString(value, field.type)); setEditing(true); }}
+          >
+            <span className="editable-value">{display}</span>
+            <span aria-hidden="true" className="material-symbols-outlined edit-affordance">edit</span>
+          </button>
         </dd>
       </div>
     );

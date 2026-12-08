@@ -101,15 +101,15 @@ export function DevicesSheet({ matrix, onClose }: { matrix: MatrixSource; onClos
                   {deleting !== d.deviceId && renaming !== d.deviceId && (
                     <div className="device-actions">
                       {!d.isCurrent && !d.verified && (
-                        <button type="button" className="device-btn" title="Verify this device" onClick={() => void verify(d.deviceId)}>
+                        <button type="button" className="device-btn" title="Verify this device" aria-label="Verify this device" onClick={() => void verify(d.deviceId)}>
                           <span aria-hidden="true" className="material-symbols-outlined">verified_user</span>
                         </button>
                       )}
-                      <button type="button" className="device-btn" title="Rename" onClick={() => { setRenameVal(d.displayName); setRenaming(d.deviceId); }}>
+                      <button type="button" className="device-btn" title="Rename" aria-label="Rename device" onClick={() => { setRenameVal(d.displayName); setRenaming(d.deviceId); }}>
                         <span aria-hidden="true" className="material-symbols-outlined">edit</span>
                       </button>
                       {!d.isCurrent && (
-                        <button type="button" className="device-btn danger" title="Remove device" onClick={() => { setDeleting(d.deviceId); setPassword(''); }}>
+                        <button type="button" className="device-btn danger" title="Remove device" aria-label="Remove device" onClick={() => { setDeleting(d.deviceId); setPassword(''); }}>
                           <span aria-hidden="true" className="material-symbols-outlined">delete</span>
                         </button>
                       )}

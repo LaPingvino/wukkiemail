@@ -2,11 +2,12 @@
   "name": "wukkiemail",
   "version": "0.0.1",
   "private": true,
-  "description": "Unified inbox — Gmail + Matrix (with bridge awareness) + eu.kiefte.issues. A Google Inbox revival.",
+  "description": "Unified inbox — Matrix + JMAP mail + eu.kiefte.issues + MatrixRTC calls. A Google Inbox revival.",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsgo --noEmit && node --experimental-strip-types scripts/theme-contrast.mjs && vite build",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs && npm run test:theme",
     "test:theme": "node --experimental-strip-types scripts/theme-contrast.mjs",
     "preview": "vite preview",
     "typecheck": "tsgo --noEmit",

@@ -1045,11 +1045,12 @@ function Inbox({
   // Note: the room/issue/email content panels are NOT in this cascade — they
   // live in the URL hash (see hash routing below) so a refresh restores them
   // and browser back/forward navigate them. This cascade is for sheets only.
-  const anyModalOpen = !!actionSheetFor || !!bundleActionFor || newTaskOpen || newDmOpen || newGroupOpen || newCallOpen || settingsOpen || doneValuesOpen || encryptionOpen || devicesOpen || addAccountOpen || jmapLoginOpen || !!bundleSheet || composeOpen;
+  const anyModalOpen = !!actionSheetFor || !!bundleActionFor || newTaskOpen || newDmOpen || newGroupOpen || newCallOpen || settingsOpen || doneValuesOpen || encryptionOpen || devicesOpen || addAccountOpen || jmapLoginOpen || !!bundleSheet || composeOpen || !!joinPrompt;
   const closeTopModalRef = useRef<() => void>(() => {});
   closeTopModalRef.current = () => {
     if (actionSheetFor) setActionSheetFor(null);
     else if (bundleActionFor) setBundleActionFor(null);
+    else if (joinPrompt) setJoinPrompt(null);
     else if (newTaskOpen) setNewTaskOpen(false);
     else if (newDmOpen) setNewDmOpen(false);
     else if (newGroupOpen) setNewGroupOpen(false);
@@ -1402,6 +1403,7 @@ function Inbox({
         // effect), so history.back() runs that same tested onPop cascade and
         // dismisses the topmost one — keyboard parity with scrim-click / back.
         if (anyModalOpen) { e.preventDefault(); history.back(); return; }
+        if (widgetRoom) { setWidgetRoom(null); return; }
         if (fullscreenBundle) { setFullscreenBundle(null); return; }
         if (settingsInTopBar && settingsOverlayOpen) { setSettingsOverlayOpen(false); return; }
         // Profile / room-settings open on top of a room — close them first, via
@@ -1414,10 +1416,10 @@ function Inbox({
         if (selectedEmail) { setSelectedEmail(null); return; }
         if (query) { applySearch(''); return; }
       }
-      // When a chat / task / email panel or any modal is open, IT owns the
-      // keyboard (RoomPanel drives its own arrow nav). Don't also move the
+      // When a chat / task / email / call / widget panel or any modal is open, IT
+      // owns the keyboard (RoomPanel drives its own arrow nav). Don't also move the
       // inbox cursor underneath.
-      if (selectedRoom || selectedIssue || selectedEmail || openThread || anyModalOpen || selectedProfile || roomSettings || membersRoom) return;
+      if (selectedRoom || selectedIssue || selectedEmail || openThread || anyModalOpen || selectedProfile || roomSettings || membersRoom || callRoom || widgetRoom || joinPrompt) return;
       // Navigate over the ACTUALLY-RENDERED rows (the bundled view reorders
       // items and hides collapsed bundles, so the global `visible` order does
       // not match what's on screen). Cap on the rendered count, and resolve the
@@ -1425,24 +1427,84 @@ function Inbox({
       // exactly what's highlighted.
       // Unified cursor over ALL navigable rows — bundle/config HEADERS and
       // entries alike (every one carries data-nav + data-idx in render order),
-      // so j/k/↑/↓ walk them the same way. A header resolves to no item.
+      // so j/k/↑/↓/←/→/Home/End walk them per the W3C APG TreeView pattern.
       const renderedCount = document.querySelectorAll('[data-nav]').length;
-      const cursorEl = (): Element | null => document.querySelector(`[data-nav][data-idx="${cursor}"]`);
+      const cursorEl = (): HTMLElement | null => document.querySelector<HTMLElement>(`[data-nav][data-idx="${cursor}"]`);
       const cursoredItem = (): InboxItem | undefined => {
         const id = cursorEl()?.getAttribute('data-item-id');
         return id ? itemById.get(id) : undefined;
       };
+      const moveCursorTo = (nextIdx: number) => {
+        navByKeyRef.current = true;
+        setCursor(nextIdx);
+      };
       if (e.key === 'j' || e.key === 'ArrowDown') {
         e.preventDefault();
+        navByKeyRef.current = true;
         setCursor((c) => Math.min(c + 1, Math.max(renderedCount - 1, 0)));
         return;
       }
       if (e.key === 'k' || e.key === 'ArrowUp') {
         e.preventDefault();
+        navByKeyRef.current = true;
         setCursor((c) => Math.max(c - 1, 0));
         return;
       }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        moveCursorTo(0);
+        return;
+      }
+      if (e.key === 'End') {
+        e.preventDefault();
+        moveCursorTo(Math.max(renderedCount - 1, 0));
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        const curEl = cursorEl();
+        const bundleKey = curEl?.getAttribute('data-bundle-key');
+        if (bundleKey) {
+          e.preventDefault();
+          if (bundleKey === '__config__') {
+            if (!configOpen) setConfigOpen(true);
+            return;
+          }
+          if (!expandedBundles.has(bundleKey)) {
+            toggleBundle(bundleKey);
+          } else {
+            const firstChild = curEl?.closest('.bundle-row')?.querySelector<HTMLElement>('.bundle-body [data-nav]');
+            const childIdx = firstChild ? Number(firstChild.getAttribute('data-idx')) : NaN;
+            if (!Number.isNaN(childIdx)) moveCursorTo(childIdx);
+          }
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        const curEl = cursorEl();
+        const bundleKey = curEl?.getAttribute('data-bundle-key');
+        if (bundleKey === '__config__' && configOpen) {
+          e.preventDefault();
+          setConfigOpen(false);
+          return;
+        }
+        if (bundleKey && bundleKey !== '__config__' && expandedBundles.has(bundleKey)) {
+          e.preventDefault();
+          toggleBundle(bundleKey);
+          return;
+        }
+        const parentHead = curEl?.closest('.bundle-body')?.closest('.bundle-row')?.querySelector<HTMLElement>(':scope > .bundle-headline > [data-nav], :scope > [data-nav]');
+        const parentIdx = parentHead ? Number(parentHead.getAttribute('data-idx')) : NaN;
+        if (!Number.isNaN(parentIdx)) {
+          e.preventDefault();
+          moveCursorTo(parentIdx);
+        }
+        return;
+      }
       if (e.key === 'Enter') {
+        // If focus is on an inline action button inside a row (not the treeitem itself),
+        // let the button's native activation handle Enter instead of opening the row.
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.closest('button, a') && !targetEl.hasAttribute('data-nav')) return;
         // On a bundle/config header, Enter folds it open/closed.
         const bundleKey = cursorEl()?.getAttribute('data-bundle-key');
         if (bundleKey) {
@@ -1483,11 +1545,16 @@ function Inbox({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [visible, cursor, query, selectedIssue, selectedRoom, selectedEmail, openThread, matrixSrc, shortcutsOpen, itemById, anyModalOpen, expandedBundles, selectedProfile, roomSettings, membersRoom, settingsInTopBar, settingsOverlayOpen, fullscreenBundle]);
+  }, [visible, cursor, query, selectedIssue, selectedRoom, selectedEmail, openThread, matrixSrc, shortcutsOpen, itemById, anyModalOpen, expandedBundles, selectedProfile, roomSettings, membersRoom, settingsInTopBar, settingsOverlayOpen, fullscreenBundle, callRoom, widgetRoom, joinPrompt, configOpen]);
 
+  const navByKeyRef = useRef(false);
   useEffect(() => {
-    const el = document.querySelector(`[data-nav][data-idx="${cursor}"]`);
+    const el = document.querySelector<HTMLElement>(`[data-nav][data-idx="${cursor}"]`);
     el?.scrollIntoView({ block: 'nearest' });
+    if (navByKeyRef.current && el) {
+      navByKeyRef.current = false;
+      el.focus({ preventScroll: true });
+    }
   }, [cursor]);
 
   // Which bundle an item folds into when it isn't important enough to show
@@ -1966,11 +2033,13 @@ function Inbox({
       data-item-id={it.id}
       data-nav
       role="treeitem"
+      tabIndex={idx === cursor ? 0 : -1}
       aria-level={level}
       aria-selected={idx === cursor}
       aria-label={ariaLabel}
       className={`item ${idx === cursor ? 'cursor' : ''} ${it.unread ? 'unread' : ''} ${it.priority <= -1 ? 'dim' : ''} ${it.invite ? 'invite' : ''}`}
       href={it.openPath}
+      onFocus={() => setCursor(idx)}
       onClick={(e) => { e.preventDefault(); openItem(it); }}
       style={{ color: 'inherit', textDecoration: 'none' }}
     >
@@ -2267,7 +2336,7 @@ function Inbox({
     return (
       <div key={`b-${g.key}`} className={`bundle-row ${open ? 'open' : ''}`} style={depth ? { marginLeft: depth * 14 } : undefined}>
         <div className="bundle-headline">
-          <button type="button" data-idx={headIdx} data-nav data-bundle-key={g.key} className={`bundle-head ${headIdx === cursor ? 'cursor' : ''}`} onClick={toggle} role="treeitem" aria-level={depth + 1} aria-expanded={open} aria-selected={headIdx === cursor} aria-label={headLabel}>
+          <button type="button" data-idx={headIdx} data-nav data-bundle-key={g.key} tabIndex={headIdx === cursor ? 0 : -1} className={`bundle-head ${headIdx === cursor ? 'cursor' : ''}`} onFocus={() => setCursor(headIdx)} onClick={toggle} role="treeitem" aria-level={depth + 1} aria-expanded={open} aria-selected={headIdx === cursor} aria-label={headLabel}>
             <span aria-hidden="true" className="material-symbols-outlined bundle-chevron">{open ? 'expand_more' : 'chevron_right'}</span>
             {(() => {
               const ic = g.key === 'pinned' ? 'push_pin'
@@ -2364,7 +2433,7 @@ function Inbox({
   // search filtering the inbox can't make the top-bar settings disappear.
   const renderConfigBundle = (inStream: boolean) => (
     <div key="b-config" className={`bundle-row config-bundle ${configOpen ? 'open' : ''} ${settingsInTopBar ? 'config-topbar' : ''} ${settingsInTopBar && settingsOverlayOpen ? 'config-overlay-open' : ''}`}>
-      <button type="button" data-idx={inStream ? 0 : undefined} data-nav={inStream ? '' : undefined} data-bundle-key={inStream ? '__config__' : undefined} className={`bundle-head ${inStream && cursor === 0 ? 'cursor' : ''}`} onClick={() => setConfigOpen((o) => !o)} role="treeitem" aria-level={1} aria-expanded={configOpen} aria-selected={inStream && cursor === 0}
+      <button type="button" data-idx={inStream ? 0 : undefined} data-nav={inStream ? '' : undefined} data-bundle-key={inStream ? '__config__' : undefined} tabIndex={inStream ? (cursor === 0 ? 0 : -1) : undefined} className={`bundle-head ${inStream && cursor === 0 ? 'cursor' : ''}`} onFocus={inStream ? () => setCursor(0) : undefined} onClick={() => setConfigOpen((o) => !o)} role={inStream ? 'treeitem' : undefined} aria-level={inStream ? 1 : undefined} aria-expanded={configOpen} aria-selected={inStream ? cursor === 0 : undefined}
         aria-label={`Settings and accounts${cryptoStatus !== 'verified' && hasEncRoom ? ', encryption needs attention' : ''}`}>
         <span aria-hidden="true" className="material-symbols-outlined bundle-chevron">
           {configOpen ? 'expand_more' : 'chevron_right'}
@@ -2634,10 +2703,9 @@ function Inbox({
           </div>
         )}
         {matrixSrc && (
-          <div className="pinned-bar" role="list" aria-label="Pinned and priority conversations">
+          <div className="pinned-bar" role="group" aria-label="Pinned and priority conversations">
             <button
               type="button"
-              role="listitem"
               className="pinned-chip pinned-chip-picker"
               title="Start a chat with someone"
               aria-label="Start a chat with someone"
@@ -2655,7 +2723,6 @@ function Inbox({
               <button
                 key={it.id}
                 type="button"
-                role="listitem"
                 className={`pinned-chip ${it.unread ? 'unread' : ''} ${spotlight ? 'spotlight' : ''} ${isRecent ? 'recent' : ''}`}
                 title={isRecent ? `Recently viewed: ${it.subject || it.from}` : (it.subject || it.from)}
                 aria-label={`Open ${it.subject || it.from}${isRecent ? ', recently viewed' : spotlight ? ', priority unread' : it.unread ? ', unread' : ''}`}
@@ -2913,7 +2980,7 @@ function Inbox({
             incomingCall={incomingCalls[0]}
             onPickUp={(rid, name) => { matrixSrc.setActiveCallRoom(rid); setCallRoom({ roomId: rid, name }); }}
             headerExtra={fullBarItems.length > 0 ? (
-              <div className="header-pinned-bar" role="list" aria-label="Pinned and priority conversations">
+              <div className="header-pinned-bar" role="group" aria-label="Pinned and priority conversations">
                 {fullBarItems.map((it) => {
                   const spotlight = it.id === topUnread?.id;
                   const isRecent = it.id === recentItem?.id;
@@ -2921,7 +2988,6 @@ function Inbox({
                   <button
                     key={it.id}
                     type="button"
-                    role="listitem"
                     className={`header-pin ${it.unread ? 'unread' : ''} ${spotlight ? 'spotlight' : ''} ${isRecent ? 'recent' : ''} ${itemRoomId(it.id) === selectedRoom ? 'current' : ''}`}
                     title={isRecent ? `Recently viewed: ${it.subject || it.from}` : (it.subject || it.from)}
                     aria-label={`Open ${it.subject || it.from}${isRecent ? ', recently viewed' : spotlight ? ', priority unread' : it.unread ? ', unread' : ''}`}
@@ -3344,18 +3410,18 @@ function ItemActions({
   const isSnoozed = item.bundles.includes('snoozed');
   return (
     <div className="item-actions" onClick={stop}>
-      <button type="button" title={isPinned ? 'Unpin' : 'Pin'} onClick={(e) => { stop(e); onTogglePin(); }}>
+      <button type="button" title={isPinned ? 'Unpin' : 'Pin'} aria-label={isPinned ? 'Unpin' : 'Pin'} onClick={(e) => { stop(e); onTogglePin(); }}>
         <span aria-hidden="true" className="material-symbols-outlined">{isPinned ? 'push_pin' : 'keep'}</span>
       </button>
       {/* Snoozed items get a one-click unsnooze; the schedule button still
           opens the chooser for re-scheduling. */}
       {isSnoozed && (
-        <button type="button" title="Unsnooze" onClick={(e) => { stop(e); onSnooze(null); }}>
+        <button type="button" title="Unsnooze" aria-label="Unsnooze" onClick={(e) => { stop(e); onSnooze(null); }}>
           <span aria-hidden="true" className="material-symbols-outlined">alarm_off</span>
         </button>
       )}
       <div style={{ position: 'relative' }}>
-        <button type="button" title={isSnoozed ? 'Reschedule snooze' : 'Snooze'} onClick={(e) => { stop(e); onOpenSnoozePopover(); }}>
+        <button type="button" title={isSnoozed ? 'Reschedule snooze' : 'Snooze'} aria-label={isSnoozed ? 'Reschedule snooze' : 'Snooze'} onClick={(e) => { stop(e); onOpenSnoozePopover(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">schedule</span>
         </button>
         {snoozePopoverOpen && (
@@ -3364,17 +3430,17 @@ function ItemActions({
       </div>
       {item.flavor === 'issue' ? (
         // Issues are "done".
-        <button type="button" title="Mark done" onClick={(e) => { stop(e); onDone(); }}>
+        <button type="button" title="Mark done" aria-label="Mark done" onClick={(e) => { stop(e); onDone(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">done_all</span>
         </button>
       ) : item.unread ? (
         // Messages are "read".
-        <button type="button" title="Mark read" onClick={(e) => { stop(e); onDone(); }}>
+        <button type="button" title="Mark read" aria-label="Mark read" onClick={(e) => { stop(e); onDone(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">mark_chat_read</span>
         </button>
       ) : (
         // Already read: the only useful toggle is back to unread.
-        <button type="button" title="Mark unread" onClick={(e) => { stop(e); onToggleUnread(); }}>
+        <button type="button" title="Mark unread" aria-label="Mark unread" onClick={(e) => { stop(e); onToggleUnread(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">mark_chat_unread</span>
         </button>
       )}
@@ -3403,19 +3469,19 @@ function BundleActions({
   return (
     <div className="item-actions bundle-actions" onClick={stop}>
       {canPin && (
-        <button type="button" title={node.pinned ? 'Unpin bundle' : 'Pin bundle to top'} onClick={(e) => { stop(e); onTogglePin(); }}>
+        <button type="button" title={node.pinned ? 'Unpin bundle' : 'Pin bundle to top'} aria-label={node.pinned ? 'Unpin bundle' : 'Pin bundle to top'} onClick={(e) => { stop(e); onTogglePin(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">{node.pinned ? 'push_pin' : 'keep'}</span>
         </button>
       )}
       {node.key === 'snoozed' ? (
         // Everything here is already snoozed — the only useful action is to
         // wake it, so skip the full snooze menu and unsnooze directly.
-        <button type="button" title="Unsnooze all" onClick={(e) => { stop(e); onSnooze(null); }}>
+        <button type="button" title="Unsnooze all" aria-label="Unsnooze all" onClick={(e) => { stop(e); onSnooze(null); }}>
           <span aria-hidden="true" className="material-symbols-outlined">alarm_off</span>
         </button>
       ) : (
         <div style={{ position: 'relative' }}>
-          <button type="button" title="Snooze all" onClick={(e) => { stop(e); onOpenSnooze(); }}>
+          <button type="button" title="Snooze all" aria-label="Snooze all" onClick={(e) => { stop(e); onOpenSnooze(); }}>
             <span aria-hidden="true" className="material-symbols-outlined">schedule</span>
           </button>
           {snoozeOpen && (
@@ -3425,15 +3491,15 @@ function BundleActions({
       )}
       {node.unread > 0 ? (
         // Issues are "done"; messages are "read".
-        <button type="button" title={issuesOnly ? 'Mark all done' : 'Mark all read'} onClick={(e) => { stop(e); onMarkDone(); }}>
+        <button type="button" title={issuesOnly ? 'Mark all done' : 'Mark all read'} aria-label={issuesOnly ? 'Mark all done' : 'Mark all read'} onClick={(e) => { stop(e); onMarkDone(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">{issuesOnly ? 'done_all' : 'mark_chat_read'}</span>
         </button>
       ) : (
-        <button type="button" title="Mark all unread" onClick={(e) => { stop(e); onMarkUnread(); }}>
+        <button type="button" title="Mark all unread" aria-label="Mark all unread" onClick={(e) => { stop(e); onMarkUnread(); }}>
           <span aria-hidden="true" className="material-symbols-outlined">mark_chat_unread</span>
         </button>
       )}
-      <button type="button" title="More actions" onClick={(e) => { stop(e); onMore(); }}>
+      <button type="button" title="More actions" aria-label="More actions" onClick={(e) => { stop(e); onMore(); }}>
         <span aria-hidden="true" className="material-symbols-outlined">more_horiz</span>
       </button>
     </div>
@@ -3715,7 +3781,7 @@ function NewGroupSheet({ matrix, onClose, onCreated }: { matrix: import('./sourc
             <span>Name</span>
             <input type="text" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Team Foo" />
           </label>
-          <label className="sheet-label">
+          <div className="sheet-label">
             <span>Invite (optional)</span>
             <PersonPicker
               matrix={matrix}
@@ -3724,7 +3790,7 @@ function NewGroupSheet({ matrix, onClose, onCreated }: { matrix: import('./sourc
               onChange={setInvites}
               placeholder="Search people or type @user:server"
             />
-          </label>
+          </div>
           {error && <p style={{ color: 'var(--md-sys-color-error)', fontSize: 13 }}>{error}</p>}
           <button type="button" className="sheet-submit" onClick={() => void submit()} disabled={!name.trim() || busy} style={{ justifySelf: 'end' }}>
             {busy ? 'Creating…' : 'Create group'}
@@ -3741,7 +3807,9 @@ function ShortcutsSheet({ onClose }: { onClose: () => void }) {
   const rows: Array<[string, string]> = [
     ['j / ↓', 'Next item'],
     ['k / ↑', 'Previous item'],
-    ['Enter', 'Open the selected item'],
+    ['→ / ←', 'Expand / collapse bundle (or jump to parent)'],
+    ['Home / End', 'First / last item'],
+    ['Enter', 'Open the selected item (or toggle bundle)'],
     ['e', 'Archive — mark message read, or task done'],
     ['u', 'Toggle unread'],
     ['s', 'Snooze to tomorrow 9am'],
@@ -3800,7 +3868,7 @@ function NewCallRoomSheet({ matrix, onClose, onCreated }: { matrix: import('./so
             <span>Name</span>
             <input type="text" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={video ? 'Video room' : 'Voice room'} />
           </label>
-          <label className="sheet-label">
+          <div className="sheet-label" role="group" aria-label="Kind">
             <span>Kind</span>
             <div style={{ display: 'flex', gap: 6 }}>
               <button type="button" className={`chip ${video ? 'active' : ''}`} onClick={() => setVideo(true)}>
@@ -3811,8 +3879,8 @@ function NewCallRoomSheet({ matrix, onClose, onCreated }: { matrix: import('./so
               </button>
             </div>
             <span className="hint">A persistent call room anyone in it can join. {video ? 'Camera on by default.' : 'Audio-only by default.'}</span>
-          </label>
-          <label className="sheet-label">
+          </div>
+          <div className="sheet-label">
             <span>Invite (optional)</span>
             <PersonPicker
               matrix={matrix}
@@ -3821,7 +3889,7 @@ function NewCallRoomSheet({ matrix, onClose, onCreated }: { matrix: import('./so
               onChange={setInvites}
               placeholder="Search people or type @user:server"
             />
-          </label>
+          </div>
           {error && <p style={{ color: 'var(--md-sys-color-error)', fontSize: 13 }}>{error}</p>}
           <button type="button" className="sheet-submit" onClick={() => void submit()} disabled={!name.trim() || busy} style={{ justifySelf: 'end' }}>
             {busy ? 'Creating…' : `Create ${video ? 'video' : 'voice'} room`}

@@ -29,21 +29,30 @@ export default tseslint.config(
     languageOptions: { globals: { ...globals.serviceworker, ...globals.browser } },
   },
   {
+    files: ['tests/**/*.mjs'],
+    languageOptions: { globals: { ...globals.node, ...globals.es2021 } },
+  },
+  {
     files: ['**/*.{ts,tsx}'],
     languageOptions: {
       ecmaVersion: 2023,
       globals: { ...globals.browser, ...globals.es2021 },
       parserOptions: { ecmaFeatures: { jsx: true } },
     },
-    // react and jsx-a11y are REGISTERED but their recommended sets are not turned
-    // on. Registering is what makes the pre-existing `// eslint-disable-next-line
-    // react/no-array-index-key` / `jsx-a11y/no-autofocus` comments in src/ resolve
-    // instead of erroring as unknown rules. Switching their recommended sets on is
-    // a separate, deliberate cleanup — this app is accessibility-first, so it's
-    // worth doing, but not as a silent side effect of reviving the lint script.
+    // react is registered so pre-existing eslint-disable comments resolve;
+    // jsx-a11y recommended rules are enforced to prevent accessibility regressions.
     plugins: { 'react-hooks': reactHooks, react, 'jsx-a11y': jsxA11y },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      ...jsxA11y.flatConfigs.recommended.rules,
+      // Chat voice/video attachments and live WebRTC feeds have no caption tracks;
+      // modal scrims & stopPropagation wrappers handle keyboard dismiss via global Escape;
+      // dialog inputs intentionally focus on open. Keep all ARIA/semantic/label rules as errors.
+      'jsx-a11y/media-has-caption': 'off',
+      'jsx-a11y/no-autofocus': 'off',
+      'jsx-a11y/click-events-have-key-events': 'off',
+      'jsx-a11y/no-static-element-interactions': 'off',
+      'jsx-a11y/no-noninteractive-element-interactions': 'off',
       // The matrix-js-sdk surface is loosely typed and this code leans on `as never`
       // casts at its edges; banning `any` outright would be noise, flagging it is not.
       '@typescript-eslint/no-explicit-any': 'warn',
