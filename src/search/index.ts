@@ -86,6 +86,9 @@ export class SearchIndex {
 
   async deleteDatabase(): Promise<void> {
     try {
+      // call() no-ops when the worker is gone (destroy() during sign-out),
+      // which would silently skip the deletion — go direct in that case.
+      if (!this.worker) throw new Error('search worker destroyed');
       await this.call<void>({ type: 'delete' });
     } catch {
       // Fallback: delete directly if worker already died

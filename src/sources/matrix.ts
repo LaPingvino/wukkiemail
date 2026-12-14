@@ -21,7 +21,7 @@ import {
   type Verifier, type VerificationRequest, type ShowSasCallbacks, type EmojiMapping,
 } from 'matrix-js-sdk/lib/crypto-api/verification.js';
 import { buildClient, loadCreds, isClassicSync, type MatrixCreds } from '../auth/matrix';
-import { storePrivateKey } from '../auth/secretStorageKeys';
+import { storePrivateKey, clearSecretStorageKeys } from '../auth/secretStorageKeys';
 import { mergeIssueEdit } from '../issueMerge';
 import { flavorForRoomMembers } from './bridges';
 
@@ -389,6 +389,20 @@ export class MatrixSource implements Source {
     await this.search.deleteDatabase();
     // Best-effort remove legacy shared DB from older builds so no stale plaintext lingers.
     try { window.indexedDB.deleteDatabase('wukkiemail-search'); } catch { /* ignore */ }
+  }
+
+  // Server-side sign-out: invalidate the access token (and this device) on
+  // the homeserver, so a copy of the token lifted from localStorage before
+  // sign-out is useless afterwards. Best-effort with a timeout — offline
+  // sign-out must still proceed to the local purge. Call before stop().
+  async revokeToken(): Promise<void> {
+    if (!this.client) return;
+    try {
+      await Promise.race([
+        this.client.logout(true),
+        new Promise((resolve) => { setTimeout(resolve, 5000); }),
+      ]);
+    } catch { /* already invalid / offline — local purge still runs */ }
   }
 
   static tryRestore(): MatrixSource | null {
@@ -1282,6 +1296,9 @@ export class MatrixSource implements Source {
       this.pokeHandler = null;
     }
     this.teardownVerification();
+    // Drop cached 4S private keys from memory on sign-out/account switch —
+    // clearSecretStorageKeys existed but was never called.
+    clearSecretStorageKeys();
     this.search.destroy();
     this.client?.stopClient();
     this.started = false;

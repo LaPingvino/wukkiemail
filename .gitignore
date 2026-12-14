@@ -8,7 +8,6 @@ dist/
 .DS_Store
 .vscode/
 .idea/
-package-lock.json
 
 # Stray compiled output: the src tree is all TypeScript. The old build ran
 # `tsc -b` (no noEmit), which emitted .js next to every .tsx; the build now

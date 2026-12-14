@@ -9,6 +9,11 @@ import {
 import { encryptAttachment, decryptAttachment } from '../src/media.ts';
 import { markdownToHtml } from '../src/markdownHtml.ts';
 import { parseMatrixToLink } from '../src/matrixToLink.ts';
+import { assertJmapApiUrl } from '../src/jmapUrl.ts';
+import { isSafeCallTemplate } from '../src/call.ts';
+import { parseMxid } from '../src/mxid.ts';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 
 test('validateSfuServiceUrl enforces HTTPS and blocks SSRF/loopback/credentials', () => {
   assert.equal(validateSfuServiceUrl('https://lk.example.org///'), 'https://lk.example.org');
@@ -99,4 +104,51 @@ test('parseMatrixToLink handles matrix.to and matrix: URIs', () => {
     action: 'join',
   });
   assert.equal(parseMatrixToLink('https://example.org/#/@alice:example.org'), null);
+});
+
+test('assertJmapApiUrl keeps the bearer token on session-related hosts', () => {
+  const session = 'https://api.fastmail.com/jmap/session';
+  assert.equal(assertJmapApiUrl(session, 'https://api.fastmail.com/jmap/api/'), 'https://api.fastmail.com/jmap/api/');
+  assert.equal(assertJmapApiUrl('https://session.example.com/jmap/session', 'https://api.example.com/jmap/'), 'https://api.example.com/jmap/');
+  assert.throws(() => assertJmapApiUrl(session, 'https://evil.example.net/jmap/'), /unrelated host/i);
+  assert.throws(() => assertJmapApiUrl(session, 'http://api.fastmail.com/jmap/'), /non-HTTPS/i);
+  assert.throws(() => assertJmapApiUrl(session, 'https://user:pass@api.fastmail.com/jmap/'), /credentials/i);
+});
+
+test('isSafeCallTemplate only allows https templates', () => {
+  assert.equal(isSafeCallTemplate('https://chat.example.eu/guest/{roomId}'), true);
+  assert.equal(isSafeCallTemplate('javascript:alert(1)'), false);
+  assert.equal(isSafeCallTemplate('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeCallTemplate('http://chat.example.eu/{roomId}'), false);
+  assert.equal(isSafeCallTemplate('https://user:pass@chat.example.eu/{roomId}'), false);
+  assert.equal(isSafeCallTemplate('not a url'), false);
+});
+
+test('CSP in public/_headers allows exactly the inline scripts in index.html', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const headers = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
+  const csp = headers.split('\n').find((l) => l.includes('Content-Security-Policy:')) ?? '';
+  assert.ok(csp, '_headers must carry a CSP');
+  assert.ok(!csp.includes("'unsafe-inline'") || !/script-src[^;]*'unsafe-inline'/.test(csp),
+    'script-src must not allow arbitrary inline scripts');
+  const inlineScripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(inlineScripts.length > 0, 'expected inline prepaint/watchdog scripts');
+  for (const body of inlineScripts) {
+    const hash = `sha256-${createHash('sha256').update(body).digest('base64')}`;
+    assert.ok(csp.includes(`'${hash}'`),
+      `inline script hash ${hash} missing from CSP — update public/_headers (prod boot would break)`);
+  }
+  // No stale hashes for scripts that no longer exist.
+  const cspHashes = [...csp.matchAll(/'(sha256-[^']+)'/g)].map((m) => m[1]);
+  assert.equal(cspHashes.length, inlineScripts.length, 'CSP hash count must match inline script count');
+});
+
+test('parseMxid rejects server names that could steer the login POST', () => {
+  assert.deepEqual(parseMxid('@alice:matrix.org'), { userId: '@alice:matrix.org', serverName: 'matrix.org' });
+  assert.deepEqual(parseMxid('alice@chat.example.eu:8448'), { userId: '@alice:chat.example.eu:8448', serverName: 'chat.example.eu:8448' });
+  assert.throws(() => parseMxid('@alice:evil.example/x'), /not a Matrix ID/i);
+  assert.throws(() => parseMxid('@alice:user@evil.example'), /not a Matrix ID/i);
+  assert.throws(() => parseMxid('@alice:evil example'), /not a Matrix ID/i);
+  assert.throws(() => parseMxid('@al ice:matrix.org'), /not a Matrix ID/i);
+  assert.throws(() => parseMxid('@alice:'), /not a Matrix ID/i);
 });

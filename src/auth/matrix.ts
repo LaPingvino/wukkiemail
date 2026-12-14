@@ -5,6 +5,9 @@
 import { createClient, MemoryStore, type MatrixClient } from 'matrix-js-sdk';
 import { IndexedDBStore } from 'matrix-js-sdk/lib/store/indexeddb.js';
 import { cryptoCallbacks } from './secretStorageKeys';
+import { parseMxid } from '../mxid';
+
+export { parseMxid };
 
 export interface MatrixCreds {
   homeserverUrl: string;
@@ -109,13 +112,57 @@ export function setClassicSync(on: boolean): void {
 export function clearCreds(slot?: string): void {
   const target = slot ?? getActiveSlot();
   if (!target) return;
+  // Capture BEFORE mutating the slot list: afterwards getActiveSlot() falls
+  // back to another slot, so comparing then never matches and the raw
+  // activeSlot key kept pointing at the removed account (the prepaint shell
+  // reads it directly and would paint that account's cached inbox).
+  const wasActive = localStorage.getItem(ACTIVE_SLOT_KEY) === target;
   localStorage.removeItem(slotKey(target));
   const slots = listSlots().filter((s) => s !== target);
   localStorage.setItem(SLOT_INDEX_KEY, JSON.stringify(slots));
-  if (getActiveSlot() === target) {
+  if (wasActive) {
     if (slots[0]) setActiveSlot(slots[0]);
     else localStorage.removeItem(ACTIVE_SLOT_KEY);
   }
+}
+
+// Best-effort wipe of everything this account left on the device, for sign-out.
+// Before this, sign-out only dropped the token: the sync store, the Rust
+// crypto store (device identity + megolm keys), the localStorage inbox cache
+// (subjects/snippets the prepaint paints before React mounts), composer
+// drafts and the search index all survived — readable by the next person to
+// open the browser profile. Callers must stop the client first (open
+// IndexedDB connections block deletion) and clear the search DB separately
+// (MatrixSource.clearSearch). Other accounts' slots/caches are untouched;
+// drafts are keyed by room, not account, so they go wholesale.
+export async function purgeLocalAccountData(userId: string, deviceId?: string): Promise<void> {
+  try {
+    localStorage.removeItem(`wukkiemail.items.cache.v1.${userId}`);
+    const draftKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      // Composer drafts + the SDK's pending-events queue (unsent message
+      // bodies in localStorage, keyed mx_pending_events_<roomId>).
+      if (k?.startsWith('wukkiemail:draft:') || k?.startsWith('mx_pending_events_')) draftKeys.push(k);
+    }
+    draftKeys.forEach((k) => localStorage.removeItem(k));
+    sessionStorage.removeItem('wm.lastVisitedRoom');
+  } catch { /* storage unavailable — nothing to purge */ }
+  const dbNames = [`wukkiemail:matrix:${userId}`];
+  if (deviceId) {
+    const prefix = `wukkiemail-crypto:${userId}:${deviceId}`;
+    dbNames.push(`${prefix}::matrix-sdk-crypto`, `${prefix}::matrix-sdk-crypto-meta`);
+  }
+  await Promise.all(dbNames.map((name) => new Promise<void>((resolve) => {
+    try {
+      const req = window.indexedDB.deleteDatabase(name);
+      const timer = setTimeout(resolve, 3000);
+      const done = () => { clearTimeout(timer); resolve(); };
+      req.onsuccess = done;
+      req.onerror = done;
+      req.onblocked = done;
+    } catch { resolve(); }
+  })));
 }
 
 // Returns the base URL for a server name (host portion of an mxid).
@@ -132,8 +179,11 @@ export async function discoverHomeserver(serverName: string): Promise<string> {
       if (typeof base === 'string') {
         try {
           const parsed = new URL(base);
-          if (parsed.protocol === 'https:') {
-            return base.replace(/\/+$/, '');
+          // https only, and no embedded credentials: the login password is
+          // POSTed to this URL, so a .well-known pointing at
+          // https://user:pass@host (or plain http) must not be honoured.
+          if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+            return parsed.origin + parsed.pathname.replace(/\/+$/, '');
           }
         } catch {
           // invalid URL in .well-known → ignore and fall through to https://<serverName>
@@ -144,15 +194,6 @@ export async function discoverHomeserver(serverName: string): Promise<string> {
     // network error → fall through to default
   }
   return `https://${serverName}`;
-}
-
-export function parseMxid(input: string): { userId: string; serverName: string } {
-  const trimmed = input.trim();
-  // Accept "@user:server", "user:server", or "user@server"
-  const m = trimmed.match(/^@?([^:@]+)[:@](.+)$/);
-  if (!m) throw new Error(`not a Matrix ID: ${input}`);
-  const [, user, server] = m;
-  return { userId: `@${user}:${server}`, serverName: server };
 }
 
 export async function loginWithPassword(

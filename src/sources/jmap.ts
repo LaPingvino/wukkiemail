@@ -16,17 +16,7 @@
 
 import type { BundleSpec, InboxItem, ItemFlavor, Source } from './types';
 import { SearchIndex, type MessageDoc, type MessageHit } from '../search';
-
-function assertHttpsUrl(raw: string, label: string): string {
-  let parsed: URL;
-  try { parsed = new URL(raw); } catch {
-    throw new Error(`Invalid ${label}: ${raw}`);
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Refusing non-HTTPS ${label} (${parsed.protocol}) — bearer tokens require HTTPS`);
-  }
-  return parsed.toString();
-}
+import { assertHttpsUrl, assertJmapApiUrl } from '../jmapUrl';
 
 export interface JmapCreds {
   sessionUrl: string; // e.g. https://api.fastmail.com/jmap/session
@@ -138,7 +128,7 @@ export class JmapSource implements Source {
       primaryAccounts?: Record<string, string>;
       username?: string;
     };
-    const apiUrl = assertHttpsUrl(body.apiUrl, 'JMAP apiUrl');
+    const apiUrl = assertJmapApiUrl(sessionUrl, body.apiUrl);
     const accountId = body.primaryAccounts?.[MAIL_CAP];
     if (!accountId) throw new Error('JMAP account has no mail capability');
     this.session = { apiUrl, accountId, username: body.username };
