@@ -49,7 +49,9 @@ export function renderFormattedHtml(
     // data-mx-spoiler is explicitly allowed (ALLOW_DATA_ATTR stays false for
     // everything else) so spoiler markup survives and we can hide it below —
     // otherwise the attribute was stripped and spoiler text showed in the clear.
-    ALLOWED_ATTR: ['href', 'title', 'name', 'target', 'rel', 'src', 'alt', 'width', 'height', 'data-mx-spoiler'],
+    // No 'name'/'id' (DOM-clobbering surface) and no 'target'/'rel' — both are
+    // forced to _blank/noopener in the post-pass below regardless of input.
+    ALLOWED_ATTR: ['href', 'title', 'src', 'alt', 'width', 'height', 'data-mx-spoiler'],
     ALLOW_DATA_ATTR: false,
   });
   // Force target=_blank rel=noopener on all anchors. DOMPurify's hooks
@@ -59,8 +61,14 @@ export function renderFormattedHtml(
   tpl.content.querySelectorAll('a').forEach((a) => {
     a.setAttribute('target', '_blank');
     a.setAttribute('rel', 'noopener noreferrer');
-    // Style matrix.to user/room mention links as pills so mentions stand out.
+    // Defence in depth on top of DOMPurify's URI check: only web/mail/phone/
+    // Matrix links and in-page fragments keep their href. Anything else
+    // (javascript:, data:, vbscript:, file:, …) becomes inert text.
     const href = a.getAttribute('href') ?? '';
+    if (href && !/^(?:https?:|mailto:|tel:|matrix:|#)/i.test(href.trim())) {
+      a.removeAttribute('href');
+    }
+    // Style matrix.to user/room mention links as pills so mentions stand out.
     if (/matrix\.to\/#\/[@!#]/.test(href)) a.classList.add('mention-pill');
   });
   // Spoilers: hide the content until clicked or activated via keyboard. The marker
@@ -76,8 +84,12 @@ export function renderFormattedHtml(
   // dropped pre-sanitise) — style it inline and lazy-load. The class is added
   // here, after sanitise, because `class` isn't in ALLOWED_ATTR.
   tpl.content.querySelectorAll('img').forEach((img) => {
+    // Surviving imgs should all be mxc→https rewrites from the pre-pass; drop
+    // anything else that slipped through (data:/http: tracking or payloads).
+    if (!/^https:\/\//i.test(img.getAttribute('src') ?? '')) { img.remove(); return; }
     img.classList.add('inline-emoji');
     img.setAttribute('loading', 'lazy');
+    img.setAttribute('referrerpolicy', 'no-referrer');
   });
   const revealSpoiler = (target: EventTarget | null, e: React.SyntheticEvent) => {
     const sp = (target as HTMLElement | null)?.closest?.('.spoiler');

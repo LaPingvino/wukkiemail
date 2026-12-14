@@ -14,14 +14,29 @@ const KEY = 'wukkiemail.callUrlTemplate';
 // bot must be in the room (!wc activate). Editable in settings → Call link.
 export const DEFAULT_CALL_TEMPLATE = 'https://chat.kiefte.eu/guest/{roomId}';
 
+// A call template must be an https URL (placeholders substituted before
+// parsing). The built URL lands in an <a href target="_blank">, so a stored
+// javascript:/data: template would be a click-to-XSS in this origin.
+export function isSafeCallTemplate(t: string): boolean {
+  try {
+    const u = new URL(t.replace('{roomId}', 'room').replace('{roomName}', 'name'));
+    return u.protocol === 'https:' && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
 export function getCallTemplate(): string {
-  try { return localStorage.getItem(KEY) || DEFAULT_CALL_TEMPLATE; } catch { return DEFAULT_CALL_TEMPLATE; }
+  try {
+    const t = localStorage.getItem(KEY);
+    return t && isSafeCallTemplate(t) ? t : DEFAULT_CALL_TEMPLATE;
+  } catch { return DEFAULT_CALL_TEMPLATE; }
 }
 
 export function setCallTemplate(v: string): void {
   try {
     const t = v.trim();
-    if (t) localStorage.setItem(KEY, t);
+    if (t && isSafeCallTemplate(t)) localStorage.setItem(KEY, t);
     else localStorage.removeItem(KEY);
   } catch { /* ignore */ }
 }

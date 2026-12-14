@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useCallback, useRef, useTransition } from
 import type { BundleSpec, ItemFlavor } from './sources/types';
 import type { MessageHit } from './search';
 import { parseQuery, matchItem, EMPTY_FILTER, isEmptyFilter } from './filter';
-import { loginWithPassword, saveCreds, clearCreds, listSlots, setActiveSlot, getActiveSlot, isLiteStorage, setLiteStorage, wasLiteStorageAutoSwitched, isClassicSync, setClassicSync } from './auth/matrix';
+import { loginWithPassword, saveCreds, clearCreds, loadCreds, purgeLocalAccountData, listSlots, setActiveSlot, getActiveSlot, isLiteStorage, setLiteStorage, wasLiteStorageAutoSwitched, isClassicSync, setClassicSync } from './auth/matrix';
 import { MatrixSource, type SyncStatusInfo } from './sources/matrix';
 import { IssuePanel } from './IssuePanel';
 import { RoomPanel } from './RoomPanel';
@@ -72,12 +72,27 @@ export function App() {
   }, []);
 
   const onSignOut = useCallback(() => {
-    if (matrix.kind === 'syncing' || matrix.kind === 'ready') {
-      const src = matrix.source;
-      void src.clearSearch().catch(() => {}).finally(() => { void src.stop(); });
+    if (matrix.kind !== 'syncing' && matrix.kind !== 'ready') {
+      // No live source (e.g. Cancel on the connect screen): just reset the
+      // form state. Clearing creds here would sign out the *previous*
+      // account whose slot is still active while adding another one.
+      setMatrix({ kind: 'none' });
+      return;
     }
-    clearCreds();
+    const src = matrix.source;
+    const creds = loadCreds(src.id);
     setMatrix({ kind: 'none' });
+    // Full sign-out, in order: revoke the token server-side, stop sync (open
+    // IndexedDB connections block deletion), purge the search index + sync
+    // store + crypto store + inbox cache + drafts, then drop the creds.
+    // Every step is best-effort; a failure must not strand the rest.
+    void (async () => {
+      await src.revokeToken().catch(() => {});
+      await src.stop().catch(() => {});
+      await src.clearSearch().catch(() => {});
+      if (creds) await purgeLocalAccountData(creds.userId, creds.deviceId).catch(() => {});
+      clearCreds(creds?.userId);
+    })();
   }, [matrix]);
 
   // Show the inbox shell as soon as the source is created, so the user

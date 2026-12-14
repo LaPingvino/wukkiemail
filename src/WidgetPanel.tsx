@@ -51,6 +51,15 @@ function WidgetView({ matrix, roomId, widget }: { matrix: MatrixSource; roomId: 
       setUrlError(`This widget uses a ${resolvedUrl.protocol} address; only https widgets are opened.`);
       return undefined;
     }
+    // Never embed our own origin: the sandbox grants allow-scripts +
+    // allow-same-origin (widgets need their own storage), so a same-origin
+    // widget URL — settable by anyone with widget power level in a room —
+    // would run with this app's origin and could read the Matrix/JMAP tokens
+    // out of localStorage via window.parent. Cross-origin https only.
+    if (resolvedUrl.origin === window.location.origin) {
+      setUrlError('This widget points at WukkieMail itself; same-origin widgets are not opened.');
+      return undefined;
+    }
     setUrlError(null);
     resolvedUrl.searchParams.set('widgetId', widget.id);
     resolvedUrl.searchParams.set('parentUrl', window.location.origin);
@@ -86,7 +95,7 @@ function WidgetView({ matrix, roomId, widget }: { matrix: MatrixSource; roomId: 
       title={widget.name}
       className="widget-iframe"
       sandbox="allow-forms allow-scripts allow-same-origin allow-popups allow-modals allow-downloads"
-      allow="microphone; camera; fullscreen; clipboard-write"
+      allow="microphone; camera; fullscreen"
     />
     </>
   );

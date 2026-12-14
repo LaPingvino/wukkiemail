@@ -181,32 +181,19 @@ export class SmallWidgetDriver extends WidgetDriver {
     return { roomId, eventId: r.event_id };
   }
 
-  public async sendDelayedEvent<K extends keyof StateEvents>(
-    delay: number | null, parentDelayId: string | null, eventType: K, content: StateEvents[K],
-    stateKey: string | null, targetRoomId: string | null,
-  ): Promise<ISendDelayedEventDetails>;
-
-  public async sendDelayedEvent<K extends keyof TimelineEvents>(
-    delay: number | null, parentDelayId: string | null, eventType: K, content: TimelineEvents[K],
-    stateKey: null, targetRoomId: string | null,
-  ): Promise<ISendDelayedEventDetails>;
-
+  // matrix-widget-api >=1.20 dropped the parentDelayId parameter from
+  // WidgetDriver.sendDelayedEvent (ClientWidgetApi warns and ignores
+  // parent_delay_id in requests). The floating ^1.17.0 range resolved to
+  // 1.20 and broke typecheck/build; the committed lockfile now pins it.
   public async sendDelayedEvent(
-    delay: number | null, parentDelayId: string | null, eventType: string, content: IContent,
+    delay: number, eventType: string, content: IContent,
     stateKey: string | null = null, targetRoomId: string | null = null,
   ): Promise<ISendDelayedEventDetails> {
     const client = this.mxClient;
     const roomId = targetRoomId || this.inRoomId;
     if (!client || !roomId) throw new Error('Not in a room or not attached to a client');
 
-    let delayOpts;
-    if (delay !== null) {
-      delayOpts = { delay, ...(parentDelayId !== null && { parent_delay_id: parentDelayId }) };
-    } else if (parentDelayId !== null) {
-      delayOpts = { parent_delay_id: parentDelayId };
-    } else {
-      throw new Error('Must provide at least one of delay or parentDelayId');
-    }
+    const delayOpts = { delay };
 
     let r: SendDelayedEventResponse | null;
     if (stateKey !== null) {

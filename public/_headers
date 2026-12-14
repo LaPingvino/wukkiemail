@@ -10,7 +10,18 @@
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: no-referrer
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: blob: data:; media-src 'self' https: blob:; connect-src 'self' https: wss:; worker-src 'self' blob:; frame-src https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  Cross-Origin-Opener-Policy: same-origin-allow-popups
+  # camera/microphone/geolocation deliberately unlisted: the app uses them
+  # (calls, day/night theme) and delegates mic/camera to call widgets via the
+  # iframe allow attribute, which a (self)-only policy would silently break.
+  Permissions-Policy: payment=(), usb=(), serial=(), bluetooth=(), midi=()
+  # The two sha256 hashes allow index.html's inline prepaint + boot-watchdog
+  # scripts (and nothing else inline). Without them script-src 'self' silently
+  # blocked both in production. tests/security.test.mjs recomputes the hashes
+  # from index.html, so editing an inline script without updating this line
+  # fails the test suite instead of breaking boot in prod.
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-8fpi1mIQe6PtR/Z9UjNv5hCpQPVKD+7tZLQoKQizUCc=' 'sha256-bUraHUC0m4oEZGCUvXn39yS8l/G/I8C2Z+5v7jZo74U='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: blob: data:; media-src 'self' https: blob:; connect-src 'self' https: wss:; worker-src 'self' blob:; frame-src https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
