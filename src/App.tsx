@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useCallback, useRef, useTransition } from
 import type { BundleSpec, ItemFlavor } from './sources/types';
 import type { MessageHit } from './search';
 import { parseQuery, matchItem, EMPTY_FILTER, isEmptyFilter } from './filter';
-import { loginWithPassword, saveCreds, clearCreds, loadCreds, purgeLocalAccountData, listSlots, setActiveSlot, getActiveSlot, isLiteStorage, setLiteStorage, wasLiteStorageAutoSwitched, isClassicSync, setClassicSync } from './auth/matrix';
+import { loginWithPassword, saveCreds, clearCreds, loadCreds, listSlots, setActiveSlot, getActiveSlot, isLiteStorage, setLiteStorage, wasLiteStorageAutoSwitched, isClassicSync, setClassicSync } from './auth/matrix';
 import { MatrixSource, type SyncStatusInfo } from './sources/matrix';
 import { IssuePanel } from './IssuePanel';
 import { RoomPanel } from './RoomPanel';
@@ -27,6 +27,7 @@ import { MembersPage } from './MembersPage';
 import { THEME_GROUPS, PALETTE_GRID, getAccent, getCustom, getStyle, getStrongAlgo, getThemeMode, setCustomTheme, setStrongAlgo, setTheme, setThemeMode, deriveRoles, requestLocation, type ThemeMode, type Accent, type ThemeStyle, type StrongAlgo } from './theme';
 import { ComposeSheet } from './ComposeSheet';
 import { JmapSource, loadJmapCreds, clearJmapCreds } from './sources/jmap';
+import { beginPurge, accountDbNames, purgeWebStorage, releaseReusedDbs } from './purge';
 import type { ManualBundle, SpaceNode, IncomingCall } from './sources/matrix';
 import { parseMatrixToLink, type MatrixLinkTarget } from './matrixToLink';
 import type { InboxItem } from './sources/types';
@@ -62,6 +63,7 @@ export function App() {
     try {
       const creds = await loginWithPassword(mxid, password);
       saveCreds(creds);
+      releaseReusedDbs(localStorage, creds.userId);
       const src = new MatrixSource(creds);
       setMatrix({ kind: 'syncing', source: src });
       await src.start();
@@ -81,22 +83,31 @@ export function App() {
     }
     const src = matrix.source;
     const creds = loadCreds(src.id);
-    // Captured now: after stop() the client may be gone.
     const deviceId = creds?.deviceId ?? src.getClient()?.getDeviceId() ?? undefined;
+    const jmap = loadJmapCreds();
+    const jmapIds = jmap ? [jmap.email ?? jmap.sessionUrl] : [];
+    // Full sign-out (src/purge.ts). 1: record a resumable marker with
+    // everything that must go, before touching anything. 2: wipe Web Storage
+    // now (inbox cache the prepaint paints, drafts, JMAP token) and drop the
+    // creds slot — named explicitly, since clearCreds() without a slot falls
+    // back to the active one, which can be another account. 3: revoke the
+    // token, stop sync and the search worker, then reload: the reload closes
+    // every IndexedDB connection (JMAP worker included), and main.tsx
+    // finishes the marker — DB deletes + revoke retry — before the app mounts.
+    beginPurge(localStorage, {
+      userId: src.id,
+      dbNames: accountDbNames(src.id, deviceId, jmapIds),
+      homeserverUrl: creds?.homeserverUrl,
+      accessToken: creds?.accessToken,
+    });
+    purgeWebStorage(localStorage, sessionStorage, src.id);
+    clearCreds(src.id);
     setMatrix({ kind: 'none' });
-    // Full sign-out, in order: revoke the token server-side, stop sync (open
-    // IndexedDB connections block deletion), purge the search index + sync
-    // store + crypto store + inbox cache + drafts, then drop the creds.
-    // Every step is best-effort; a failure must not strand the rest.
     void (async () => {
       await src.revokeToken().catch(() => {});
       await src.stop().catch(() => {});
       await src.clearSearch().catch(() => {});
-      await purgeLocalAccountData(src.id, deviceId).catch(() => {});
-      // Always name the slot: clearCreds() with no slot falls back to the
-      // *active* slot, which (creds already gone, e.g. removed in another
-      // tab) can be a different account that must stay signed in.
-      clearCreds(src.id);
+      window.location.reload();
     })();
   }, [matrix]);
 

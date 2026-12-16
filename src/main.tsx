@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { ErrorBoundary } from './ErrorBoundary';
+import { readPendingPurges, resumePendingPurges, type IdbFactoryLike } from './purge';
 import { applyTheme, startThemeWatcher } from './theme';
 import './material'; // side-effect: register Material Web custom elements
 import './styles.css';
@@ -47,6 +48,17 @@ void requestPersistentStorage();
 
 const root = document.getElementById('root');
 if (!root) throw new Error('no #root');
+// Finish any interrupted sign-out purge (src/purge.ts) BEFORE the app mounts,
+// so no sign-in or restore can run on top of a half-wiped account. A no-op
+// (one localStorage read) when nothing is pending.
+const pendingPurge = readPendingPurges(localStorage).length
+  ? resumePendingPurges({
+    ls: localStorage,
+    idb: typeof indexedDB !== 'undefined' ? (indexedDB as unknown as IdbFactoryLike) : null,
+    fetch: (url, init) => fetch(url, init),
+  }).catch(() => {})
+  : Promise.resolve();
+await pendingPurge;
 createRoot(root).render(
   <React.StrictMode>
     <ErrorBoundary>

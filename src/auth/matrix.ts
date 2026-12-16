@@ -126,45 +126,6 @@ export function clearCreds(slot?: string): void {
   }
 }
 
-// Best-effort wipe of everything this account left on the device, for sign-out.
-// Before this, sign-out only dropped the token: the sync store, the Rust
-// crypto store (device identity + megolm keys), the localStorage inbox cache
-// (subjects/snippets the prepaint paints before React mounts), composer
-// drafts and the search index all survived — readable by the next person to
-// open the browser profile. Callers must stop the client first (open
-// IndexedDB connections block deletion) and clear the search DB separately
-// (MatrixSource.clearSearch). Other accounts' slots/caches are untouched;
-// drafts are keyed by room, not account, so they go wholesale.
-export async function purgeLocalAccountData(userId: string, deviceId?: string): Promise<void> {
-  try {
-    localStorage.removeItem(`wukkiemail.items.cache.v1.${userId}`);
-    const draftKeys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      // Composer drafts + the SDK's pending-events queue (unsent message
-      // bodies in localStorage, keyed mx_pending_events_<roomId>).
-      if (k?.startsWith('wukkiemail:draft:') || k?.startsWith('mx_pending_events_')) draftKeys.push(k);
-    }
-    draftKeys.forEach((k) => localStorage.removeItem(k));
-    sessionStorage.removeItem('wm.lastVisitedRoom');
-  } catch { /* storage unavailable — nothing to purge */ }
-  const dbNames = [`wukkiemail:matrix:${userId}`];
-  if (deviceId) {
-    const prefix = `wukkiemail-crypto:${userId}:${deviceId}`;
-    dbNames.push(`${prefix}::matrix-sdk-crypto`, `${prefix}::matrix-sdk-crypto-meta`);
-  }
-  await Promise.all(dbNames.map((name) => new Promise<void>((resolve) => {
-    try {
-      const req = window.indexedDB.deleteDatabase(name);
-      const timer = setTimeout(resolve, 3000);
-      const done = () => { clearTimeout(timer); resolve(); };
-      req.onsuccess = done;
-      req.onerror = done;
-      req.onblocked = done;
-    } catch { resolve(); }
-  })));
-}
-
 // Returns the base URL for a server name (host portion of an mxid).
 // Falls back to https://<serverName> if .well-known is absent — same behavior
 // as Element and matrix-js-sdk's autoDiscoveryFromDomain.
