@@ -113,6 +113,11 @@ test('assertJmapApiUrl keeps the bearer token on session-related hosts', () => {
   assert.throws(() => assertJmapApiUrl(session, 'https://evil.example.net/jmap/'), /unrelated host/i);
   assert.throws(() => assertJmapApiUrl(session, 'http://api.fastmail.com/jmap/'), /non-HTTPS/i);
   assert.throws(() => assertJmapApiUrl(session, 'https://user:pass@api.fastmail.com/jmap/'), /credentials/i);
+  // Multi-label public suffix and IP literals: no sibling rule across the suffix.
+  assert.throws(() => assertJmapApiUrl('https://mail.example.co.uk/jmap/session', 'https://evil.co.uk/jmap/'), /unrelated host/i);
+  assert.equal(assertJmapApiUrl('https://mail.example.co.uk/jmap/session', 'https://api.example.co.uk/jmap/'), 'https://api.example.co.uk/jmap/');
+  assert.throws(() => assertJmapApiUrl('https://10.0.0.5/jmap/session', 'https://192.168.0.5/jmap/'), /unrelated host/i);
+  assert.throws(() => assertJmapApiUrl('https://example.com/jmap/session', 'https://evil.com/jmap/'), /unrelated host/i);
 });
 
 test('isSafeCallTemplate only allows https templates', () => {

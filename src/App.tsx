@@ -81,6 +81,8 @@ export function App() {
     }
     const src = matrix.source;
     const creds = loadCreds(src.id);
+    // Captured now: after stop() the client may be gone.
+    const deviceId = creds?.deviceId ?? src.getClient()?.getDeviceId() ?? undefined;
     setMatrix({ kind: 'none' });
     // Full sign-out, in order: revoke the token server-side, stop sync (open
     // IndexedDB connections block deletion), purge the search index + sync
@@ -90,8 +92,11 @@ export function App() {
       await src.revokeToken().catch(() => {});
       await src.stop().catch(() => {});
       await src.clearSearch().catch(() => {});
-      if (creds) await purgeLocalAccountData(creds.userId, creds.deviceId).catch(() => {});
-      clearCreds(creds?.userId);
+      await purgeLocalAccountData(src.id, deviceId).catch(() => {});
+      // Always name the slot: clearCreds() with no slot falls back to the
+      // *active* slot, which (creds already gone, e.g. removed in another
+      // tab) can be a different account that must stay signed in.
+      clearCreds(src.id);
     })();
   }, [matrix]);
 
